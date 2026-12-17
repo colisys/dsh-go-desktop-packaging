@@ -376,6 +376,84 @@ index e8d406ff0..9eec95bd5 100644
          await _setTrayMenu(l10n);
        }
      } on Object {
+diff --git a/app/lib/state/hosts_state.dart b/app/lib/state/hosts_state.dart
+index 046ca09a7..2a92cea98 100644
+--- a/app/lib/state/hosts_state.dart
++++ b/app/lib/state/hosts_state.dart
+@@ -380,9 +380,15 @@ class ActiveHostController extends Notifier<HostRef> {
+     final owner = ref;
+     try {
+       final prefs = await SharedPreferences.getInstance();
+-      final restored = HostRef.decode(prefs.getString(prefsKey), ref.read(defaultHostProvider));
++      final fallback = ref.read(defaultHostProvider);
++      final restored = HostRef.decode(prefs.getString(prefsKey), fallback);
++      // The desktop has no on-device runtime; an old/preference entry for it is this computer.
++      final resolved = isDesktop && restored.isLocal ? fallback : restored;
+       final autoConnect = prefs.getBool(RemoteAutoConnectController.prefsKey) ?? true;
+-      if (!_touched && owner.mounted && autoConnect) state = restored;
++      if (!_touched && owner.mounted && autoConnect) state = resolved;
++      if (!_touched && isDesktop && restored.isLocal) {
++        unawaited(prefs.setString(prefsKey, resolved.encode()).catchError((_) => false));
++      }
+     } catch (_) {
+       // No preferences backend (tests): stay on 本机.
+     }
+@@ -391,14 +397,15 @@ class ActiveHostController extends Notifier<HostRef> {
+   /// Switches hosts. The open conversation belongs to the old host, so the
+   /// chat goes back to "新对话".
+   void select(HostRef host) {
++    final wanted = isDesktop && host.isLocal ? ref.read(defaultHostProvider) : host;
+     _touched = true;
+-    if (host == state && host.name == state.name) return;
+-    final changed = host != state;
+-    state = host;
++    if (wanted == state && wanted.name == state.name) return;
++    final changed = wanted != state;
++    state = wanted;
+     if (changed) ref.read(currentSessionProvider.notifier).select(null);
+     unawaited(
+       SharedPreferences.getInstance()
+-          .then((prefs) => prefs.setString(prefsKey, host.encode()))
++          .then((prefs) => prefs.setString(prefsKey, wanted.encode()))
+           .catchError((_) => false),
+     );
+   }
+diff --git a/app/lib/ui/remote/host_switcher.dart b/app/lib/ui/remote/host_switcher.dart
+index ba81f8e67..084c5557c 100644
+--- a/app/lib/ui/remote/host_switcher.dart
++++ b/app/lib/ui/remote/host_switcher.dart
+@@ -130,7 +130,7 @@ class HostSheet extends ConsumerWidget {
+               SheetGroup(
+                 margin: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 0, SheetTitleBar.inset, 12),
+                 children: [
+-                  if (localAvailable)
++                  if (!isDesktop && localAvailable)
+                     _HostRow(
+                       host: HostRef.local,
+                       title: l10n.commonThisPhone,
+diff --git a/app/lib/ui/remote/remote_screen.dart b/app/lib/ui/remote/remote_screen.dart
+index 635abeac0..576586a7c 100644
+--- a/app/lib/ui/remote/remote_screen.dart
++++ b/app/lib/ui/remote/remote_screen.dart
+@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
++import '../../desktop/platform.dart';
+ import '../../l10n/l10n.dart';
+ import '../../remote/relay/relay_backend.dart';
+ import '../../runtime/local_footprint.dart';
+@@ -342,8 +343,8 @@ class _ActiveCard extends ConsumerWidget {
+         (error?.kind == HostLinkErrorKind.hostKeyMismatch || error?.kind == HostLinkErrorKind.hostKeyUnverified);
+     void reconnect() => ref.read(remoteConnectionProvider(active).notifier).retry();
+     final failed = status.phase == HostLinkPhase.failed && error != null;
+-    // No runtime on this phone: 本机 is nowhere to go back to.
+-    final canGoLocal = ref.watch(localRuntimeProvider.select((s) => !s.status.runtimeMissing));
++    // No runtime on this phone: 本机 is nowhere to go back to. The desktop has no 本机 either.
++    final canGoLocal = !isDesktop && ref.watch(localRuntimeProvider.select((s) => !s.status.runtimeMissing));
+     return OverviewCard(
+       leading: OverviewGlyph(hostKindIcon(active.kind), tint: hostKindTint(active.kind)),
+       title: Text(l10n.remoteActiveHost(name)),
 diff --git a/app/linux/.gitignore b/app/linux/.gitignore
 new file mode 100644
 index 000000000..d3896c984
@@ -13896,6 +13974,36 @@ index 000000000..375825300
 +    expect(items.map((e) => e['label']), contains('Open'));
 +  }, skip: !Platform.isLinux);
 +}
+diff --git a/app/test/desktop/pairing_computer_test.dart b/app/test/desktop/pairing_computer_test.dart
+index c7d3f0f86..367832ac3 100644
+--- a/app/test/desktop/pairing_computer_test.dart
++++ b/app/test/desktop/pairing_computer_test.dart
+@@ -3,6 +3,7 @@
+ 
+ import 'dart:io';
+ 
++import 'package:dsh_app/desktop/platform.dart';
+ import 'package:dsh_app/links/computer_links.dart';
+ import 'package:dsh_app/links/link_router.dart';
+ import 'package:dsh_app/remote/secret_store.dart';
+@@ -174,5 +175,17 @@ void main() {
+       await container.read(activeHostProvider.notifier).forget((host) => host == HostRef.computer('abc'));
+       expect(container.read(activeHostProvider), HostRef.thisComputer);
+     });
++
++    test('the desktop ignores the on-device host in saved preferences and selection', () async {
++      debugDesktop = true;
++      addTearDown(() => debugDesktop = null);
++      SharedPreferences.setMockInitialValues({'active_host': HostRef.local.encode()});
++      final container = ProviderContainer(overrides: [defaultHostProvider.overrideWithValue(HostRef.thisComputer)]);
++      addTearDown(container.dispose);
++      await container.read(activeHostProvider.notifier).ready;
++      expect(container.read(activeHostProvider), HostRef.thisComputer);
++      container.read(activeHostProvider.notifier).select(HostRef.local);
++      expect(container.read(activeHostProvider), HostRef.thisComputer);
++    });
+   });
+ }
 diff --git a/docs/architecture.md b/docs/architecture.md
 index 493a23f3b..88195c866 100644
 --- a/docs/architecture.md
@@ -13918,7 +14026,7 @@ index 493a23f3b..88195c866 100644
  - **伙伴、社交、酒馆与桌宠**：
    - [`docs/design/companion.md`](design/companion.md) — 伙伴小屋、记忆、通知留意、常驻与适配契约
 diff --git a/docs/design/desktop.md b/docs/design/desktop.md
-index 46564ade9..bf65e7488 100644
+index 46564ade9..346e44f92 100644
 --- a/docs/design/desktop.md
 +++ b/docs/design/desktop.md
 @@ -1,6 +1,6 @@
@@ -13942,6 +14050,23 @@ index 46564ade9..bf65e7488 100644
  ## 一种电脑，两种到法
  
  `HostKind.computer` 指一台有主机的电脑，`HostRef.computer(id)`。这台电脑的 id 是 `this`，配对过的电脑用它的公钥指纹。两者的区别只在怎样到达：
+@@ -79,6 +85,16 @@ DSH 是可选的：`GET /dsh-go/v1/dsh` 说它在不在；`POST {"action":"start
+ 
+ 待做：提权那一步（要界面上的同意和一个提权的小程序）、安装包里的规则、界面上的那句话。
+ 
++### Linux 防火墙
++
++Linux 上网关不探测也不自动修改防火墙，`firewall` 为 `null`。使用 firewalld/ufw 时需放行网关的 TCP 端口（首次配对后保存在 `~/.dsh-go/agents/gateway/identity.json` 的 `port`）以及 UDP `47115`（局域网发现）；否则端口在本机监听但手机仍连不上，界面也不会提示。例如 firewalld：
++
++```bash
++port=$(python3 -c "import json, os; print(json.load(open(os.path.expanduser('~/.dsh-go/agents/gateway/identity.json')))['port'])")
++sudo firewall-cmd --permanent --zone=public --add-port="$port/tcp" --add-port=47115/udp
++sudo firewall-cmd --reload
++```
++
+ ### 找回来
+ 
+ 电脑换了地址时，App 向局域网广播 `{"dshgo":1,"find":"<公钥 sha256 前 16 位 hex>"}`（UDP 47115），认得自己的主机单播回答 `{"dshgo":1,"here":"…","port":n}`。回答只是线索，身份仍由握手确认。拨号出去的电脑连不上时也这样问（子网广播地址和 255.255.255.255），握手成功后才记下新地址。
 diff --git a/tooling/build-linux.sh b/tooling/build-linux.sh
 new file mode 100755
 index 000000000..23a26e51c

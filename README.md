@@ -56,6 +56,16 @@
    macOS 包为 ad-hoc 签名，首次运行若被 Gatekeeper 拦截可右键打开，或执行
    `xattr -dr com.apple.quarantine dsh_go.app`。
 
+### Linux 手机配对防火墙
+
+gateway 只在配对页打开或已有已配对设备时监听 TCP 端口（端口保存在 `~/.dsh-go/agents/gateway/identity.json` 的 `port`），并用 UDP 47115 做局域网发现。使用 firewalld / ufw 时需要放行该 TCP 端口和 UDP 47115，否则本机看到端口在监听、手机仍然连不上。例如 firewalld：
+
+```bash
+port=$(python3 -c "import json, os; print(json.load(open(os.path.expanduser('~/.dsh-go/agents/gateway/identity.json')))['port'])")
+sudo firewall-cmd --permanent --zone=public --add-port="$port/tcp" --add-port=47115/udp
+sudo firewall-cmd --reload
+```
+
 ## 上游更新时
 
 拉取新 tag 后重新应用 `patches/desktop.patch` 并本地构建。若 `git apply --3way` 冲突，说明补丁需要适配上游改动；调整补丁后重新验证构建。本仓库不会自动发布任何产物。
