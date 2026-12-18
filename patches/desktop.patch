@@ -463,10 +463,10 @@ index 000000000..d3896c984
 +flutter/ephemeral
 diff --git a/app/linux/CMakeLists.txt b/app/linux/CMakeLists.txt
 new file mode 100644
-index 000000000..7e512c4b5
+index 000000000..03bc6d3bc
 --- /dev/null
 +++ b/app/linux/CMakeLists.txt
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,143 @@
 +# Project-level configuration.
 +cmake_minimum_required(VERSION 3.13)
 +project(runner LANGUAGES CXX)
@@ -552,12 +552,11 @@ index 000000000..7e512c4b5
 +
 +
 +# === Installation ===
-+# By default, "installing" just makes a relocatable bundle in the build
-+# directory.
++# "Installing" makes a relocatable bundle in the build directory. Force this
++# even when CMAKE_INSTALL_PREFIX came from the environment or a cache (e.g.
++# /usr/local), which otherwise fails with Permission denied.
 +set(BUILD_BUNDLE_DIR "${PROJECT_BINARY_DIR}/bundle")
-+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-+  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
-+endif()
++set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
 +
 +# Start with a clean build bundle directory every time.
 +install(CODE "
