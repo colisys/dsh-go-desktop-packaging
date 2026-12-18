@@ -34,7 +34,8 @@
      ```bash
      sudo apt-get install -y --no-install-recommends \
        clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
-       libayatana-appindicator3-dev libsecret-1-dev libpulse-dev
+       libayatana-appindicator3-dev libsecret-1-dev libpulse-dev \
+       libstdc++-16-dev
      ```
 
    - macOS：安装 Xcode 命令行工具，确保 `flutter build macos` 可用。
