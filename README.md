@@ -4,7 +4,7 @@
 
 ## 文件
 
-- `patches/desktop.patch`：以上游 `v2.1.0` 为基线的桌面适配补丁（二进制安全，含图标 PNG 与脚本可执行位），覆盖 Linux/macOS Flutter 宿主、桌面通道适配与打包脚本。上游后续 tag 若改动相关文件，补丁可能需要适配。
+- `patches/desktop.patch`：以上游 `v2.2.0` 为基线的桌面适配补丁（二进制安全，含图标 PNG 与脚本可执行位），覆盖 Linux/macOS Flutter 宿主、桌面通道适配与打包脚本。上游后续 tag 若改动相关文件，补丁可能需要适配。
 - `LICENSE` / `NOTICE`：AGPL-3.0 许可与上游归属、品牌素材限制说明。
 
 ## 本机构建方法
@@ -18,7 +18,7 @@
    git clone --branch <upstream-tag> https://github.com/ccch1mneyyy/dsh-go.git dsh-go
    ```
 
-   补丁以 `v2.1.0` 为基线；首次可直接使用 `--branch v2.1.0`，上游更新后改用新 tag。
+   补丁以 `v2.2.0` 为基线；首次可直接使用 `--branch v2.2.0`，上游更新后改用新 tag。
 
 2. 应用补丁（上游更新 tag 后重复此步；若冲突需先 rebase/更新 `patches/desktop.patch`）：
 
