@@ -322,8 +322,147 @@ index aa4e7a9f5..15cc98495 100644
        await folder.create(recursive: true);
        final name = (args['name'] as String).split(RegExp(r'[\\/]')).last;
        return saveDownload(File(args['path'] as String), folder, name);
+diff --git a/app/lib/desktop/ui/desktop_frame.dart b/app/lib/desktop/ui/desktop_frame.dart
+index 1112a9dd1..c6df9e402 100644
+--- a/app/lib/desktop/ui/desktop_frame.dart
++++ b/app/lib/desktop/ui/desktop_frame.dart
+@@ -224,70 +224,72 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
+     _syncFold(layout);
+     final theme = Theme.of(context);
+     _syncThemes(theme);
+-    return _FrameContent(
+-      chat: widget.chat,
+-      panel: widget.panel,
+-      section: section,
+-      onChatShown: _showChat,
+-      child: Theme(
+-        data: _desktopTheme,
+-        child: RightClickAsLongPress(
+-          child: DesktopShortcuts(
+-            onSearch: () {
+-              if (!firstRun) unawaited(_search());
+-            },
+-            onNewChat: () {
+-              if (!firstRun) _newChat();
+-            },
+-            onSection: (s) {
+-              if (!firstRun) show(s);
+-            },
+-            onFold: () {
+-              if (!firstRun) _toggleFold();
+-            },
+-            onSettings: () {
+-              if (!firstRun) _openSettings();
+-            },
+-            onBack: () {
+-              if (!firstRun) _back();
+-            },
+-            child: Focus(
+-              autofocus: true,
+-              onKeyEvent: desktopNewLine,
+-              child: MediaQuery.removePadding(
+-                context: context,
+-                removeTop: true,
+-                removeBottom: true,
+-                removeLeft: true,
+-                removeRight: true,
+-                child: Column(
+-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+-                  children: [
+-                    RepaintBoundary(
+-                      child: DesktopTitleBar(
+-                        folded: layout.folded,
+-                        bare: firstRun,
+-                        onFold: _toggleFold,
+-                        onSearch: _search,
+-                        searchKeys: commandKeys('K'),
++    return DesktopWindow.instance.resizeArea(
++      child: _FrameContent(
++        chat: widget.chat,
++        panel: widget.panel,
++        section: section,
++        onChatShown: _showChat,
++        child: Theme(
++          data: _desktopTheme,
++          child: RightClickAsLongPress(
++            child: DesktopShortcuts(
++              onSearch: () {
++                if (!firstRun) unawaited(_search());
++              },
++              onNewChat: () {
++                if (!firstRun) _newChat();
++              },
++              onSection: (s) {
++                if (!firstRun) show(s);
++              },
++              onFold: () {
++                if (!firstRun) _toggleFold();
++              },
++              onSettings: () {
++                if (!firstRun) _openSettings();
++              },
++              onBack: () {
++                if (!firstRun) _back();
++              },
++              child: Focus(
++                autofocus: true,
++                onKeyEvent: desktopNewLine,
++                child: MediaQuery.removePadding(
++                  context: context,
++                  removeTop: true,
++                  removeBottom: true,
++                  removeLeft: true,
++                  removeRight: true,
++                  child: Column(
++                    crossAxisAlignment: CrossAxisAlignment.stretch,
++                    children: [
++                      RepaintBoundary(
++                        child: DesktopTitleBar(
++                          folded: layout.folded,
++                          bare: firstRun,
++                          onFold: _toggleFold,
++                          onSearch: _search,
++                          searchKeys: commandKeys('K'),
++                        ),
+                       ),
+-                    ),
+-                    Expanded(
+-                      child: AnimatedSwitcher(
+-                        duration: AppMotion.of(context, AppMotion.slow),
+-                        switchInCurve: AppMotion.enter,
+-                        child: firstRun
+-                            ? DesktopFirstRun(
+-                                key: const ValueKey('first-run'),
+-                                onDone: () => unawaited(ref.read(desktopFirstRunDoneProvider.notifier).finish()),
+-                              )
+-                            : KeyedSubtree(
+-                                key: const ValueKey('frame'),
+-                                child: _columns(context, layout, section),
+-                              ),
++                      Expanded(
++                        child: AnimatedSwitcher(
++                          duration: AppMotion.of(context, AppMotion.slow),
++                          switchInCurve: AppMotion.enter,
++                          child: firstRun
++                              ? DesktopFirstRun(
++                                  key: const ValueKey('first-run'),
++                                  onDone: () => unawaited(ref.read(desktopFirstRunDoneProvider.notifier).finish()),
++                                )
++                              : KeyedSubtree(
++                                  key: const ValueKey('frame'),
++                                  child: _columns(context, layout, section),
++                                ),
++                        ),
+                       ),
+-                    ),
+-                  ],
++                    ],
++                  ),
+                 ),
+               ),
+             ),
 diff --git a/app/lib/desktop/window.dart b/app/lib/desktop/window.dart
-index 15488f57a..0a7ec76a0 100644
+index 15488f57a..4f4d388a7 100644
 --- a/app/lib/desktop/window.dart
 +++ b/app/lib/desktop/window.dart
 @@ -39,7 +39,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls
@@ -353,7 +492,20 @@ index 15488f57a..0a7ec76a0 100644
        ),
        () async {
          if (bounds != null) await windowManager.setBounds(bounds);
-@@ -354,7 +354,8 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls
+@@ -192,8 +192,10 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls
+ 
+   Widget dragArea({required Widget child}) => isDesktop ? DragToMoveArea(child: child) : child;
+ 
+-  /// Edges and corners that resize a window drawn without a frame.
+-  Widget resizeArea({required Widget child}) => isDesktop ? DragToResizeArea(child: child) : child;
++  /// Edges and corners that resize a window drawn without a frame on Linux;
++  /// Windows and macOS keep their native edge resizing.
++  Widget resizeArea({required Widget child}) =>
++      isDesktop && Platform.isLinux ? DragToResizeArea(child: child) : child;
+ 
+   @override
+   void minimize() => unawaited(windowManager.minimize());
+@@ -354,7 +356,8 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls
  
      try {
        await trayManager.setIcon(_trayIcon);
@@ -363,7 +515,7 @@ index 15488f57a..0a7ec76a0 100644
        await _setTrayMenu(appL10n);
        trayManager.addListener(this);
        _nativeWindowsTray = false;
-@@ -406,7 +407,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls
+@@ -406,7 +409,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls
            'items': _nativeMenuItems(l10n),
          });
        } else {
