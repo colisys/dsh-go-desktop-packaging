@@ -785,12 +785,13 @@ index 000000000..e7c5c5437
 +}
 diff --git a/app/linux/runner/my_application.cc b/app/linux/runner/my_application.cc
 new file mode 100644
-index 000000000..af90df29d
+index 000000000..bcc7245da
 --- /dev/null
 +++ b/app/linux/runner/my_application.cc
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,165 @@
 +#include "my_application.h"
 +
++#include <gio/gio.h>
 +#include <flutter_linux/flutter_linux.h>
 +
 +#include "flutter/generated_plugin_registrant.h"
@@ -802,6 +803,38 @@ index 000000000..af90df29d
 +};
 +
 +G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
++
++// Flutter picks its GTK input method through GtkIMContextMulticontext, which
++// only loads fcitx5's module when GTK_IM_MODULE is set. Desktop sessions that
++// start fcitx5 without exporting it fall back to the simple context and drop
++// CJK composition, so select fcitx when it owns the session bus name.
++static void ensure_fcitx_im_module() {
++  if (g_getenv("GTK_IM_MODULE") != nullptr) {
++    return;
++  }
++
++  g_autoptr(GError) error = nullptr;
++  g_autoptr(GDBusConnection) bus =
++      g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &error);
++  if (bus == nullptr) {
++    return;
++  }
++
++  g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
++      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
++      "org.freedesktop.DBus", "NameHasOwner",
++      g_variant_new("(s)", "org.fcitx.Fcitx5"), G_VARIANT_TYPE("(b)"),
++      G_DBUS_CALL_FLAGS_NONE, -1, nullptr, &error);
++  if (reply == nullptr) {
++    return;
++  }
++
++  gboolean has_owner = FALSE;
++  g_variant_get(reply, "(b)", &has_owner);
++  if (has_owner) {
++    g_setenv("GTK_IM_MODULE", "fcitx", TRUE);
++  }
++}
 +
 +// Called when first Flutter frame received.
 +static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -907,6 +940,8 @@ index 000000000..af90df29d
 +static void my_application_init(MyApplication* self) {}
 +
 +MyApplication* my_application_new() {
++  ensure_fcitx_im_module();
++
 +  // Set the program name to the application ID, which helps various systems
 +  // like GTK and desktop environments map this running application to its
 +  // corresponding .desktop file. This ensures better integration by allowing
