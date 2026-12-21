@@ -14344,10 +14344,10 @@ index 000000000..23a26e51c
 +echo "built $target"
 diff --git a/tooling/build-macos.sh b/tooling/build-macos.sh
 new file mode 100755
-index 000000000..e0a0be84d
+index 000000000..d1010ceb6
 --- /dev/null
 +++ b/tooling/build-macos.sh
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,137 @@
 +#!/usr/bin/env bash
 +# Builds the macOS desktop app and packages it as a DMG:
 +#
@@ -14379,6 +14379,23 @@ index 000000000..e0a0be84d
 +mkdir -p "$OUT"
 +OUT=$(CDPATH= cd "$OUT" && pwd)
 +[[ $(uname -s) == Darwin ]] || die 'macOS only'
++
++VERIFIED_MACOS_MAX=14.8.9
++
++version_gt() { # a b -> true when version a > version b
++  local IFS=. i
++  local -a a=($1) b=($2)
++  for i in 0 1 2 3; do
++    ((${a[i]:-0} > ${b[i]:-0})) && return 0
++    ((${a[i]:-0} < ${b[i]:-0})) && return 1
++  done
++  return 1
++}
++
++macos_version=$(sw_vers -productVersion)
++if version_gt "$macos_version" "$VERIFIED_MACOS_MAX"; then
++  echo "build-macos: warning: macOS $macos_version is unverified (verified through $VERIFIED_MACOS_MAX)" >&2
++fi
 +
 +if [[ $(sysctl -n hw.optional.arm64 2>/dev/null || echo 0) == 1 ]]; then
 +  arch=arm64

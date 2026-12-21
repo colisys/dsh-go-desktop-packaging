@@ -39,7 +39,7 @@
        libstdc++-16-dev
      ```
 
-   - macOS：安装 Xcode 命令行工具，确保 `flutter build macos` 可用。若使用较旧的 Xcode / macOS SDK 构建失败，可在首次 `flutter pub get` 之后应用依赖兼容补丁（按 `pubspec.lock` 当前解析的包版本制作，版本变化时需更新补丁）：
+   - macOS：安装 Xcode 命令行工具，确保 `flutter build macos` 可用。构建脚本会检查 macOS 版本，目前仅验证到 `14.8.9`，更高版本会标记为未验证并给出警告。若使用较旧的 Xcode / macOS SDK 构建失败，可在首次 `flutter pub get` 之后应用依赖兼容补丁（按 `pubspec.lock` 当前解析的包版本制作，版本变化时需更新补丁）：
 
      ```bash
      patch -d "$HOME/.pub-cache/hosted/pub.dev" -p1 < "$PWD/dsh-go-desktop-packaging/patches/macos-deps-compat.patch"
