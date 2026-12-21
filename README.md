@@ -5,6 +5,7 @@
 ## 文件
 
 - `patches/desktop.patch`：以上游 `v2.2.0` 为基线的桌面适配补丁（二进制安全，含图标 PNG 与脚本可执行位），覆盖 Linux/macOS Flutter 宿主、桌面通道适配与打包脚本。上游后续 tag 若改动相关文件，补丁可能需要适配。
+- `patches/macos-deps-compat.patch`：macOS 第三方依赖（pub-cache）的本地兼容补丁，与 Linux 补丁分开维护，用于本机 Xcode / macOS SDK 较旧时完成构建，不修改上游源码。
 - `LICENSE` / `NOTICE`：AGPL-3.0 许可与上游归属、品牌素材限制说明。
 
 ## 本机构建方法
@@ -38,7 +39,11 @@
        libstdc++-16-dev
      ```
 
-   - macOS：安装 Xcode 命令行工具，确保 `flutter build macos` 可用。
+   - macOS：安装 Xcode 命令行工具，确保 `flutter build macos` 可用。若使用较旧的 Xcode / macOS SDK 构建失败，可在首次 `flutter pub get` 之后应用依赖兼容补丁（按 `pubspec.lock` 当前解析的包版本制作，版本变化时需更新补丁）：
+
+     ```bash
+     patch -d "$HOME/.pub-cache/hosted/pub.dev" -p1 < "$PWD/dsh-go-desktop-packaging/patches/macos-deps-compat.patch"
+     ```
 
 4. 执行构建（脚本会固定版本下载 Node 22 LTS，并输出到指定目录）：
 
@@ -51,7 +56,7 @@
    # macOS（Intel 或 Apple Silicon 主机）
    cd dsh-go
    tooling/build-macos.sh --out /path/to/dist
-   # 产物：dsh-go-macos-<x64|arm64>-<version>.zip（内含 dsh_go.app）
+   # 产物：dsh-go-macos-<x64|arm64>-<version>.dmg（内含 dsh_go.app 与 Applications 快捷方式）
    ```
 
    macOS 包为 ad-hoc 签名，首次运行若被 Gatekeeper 拦截可右键打开，或执行

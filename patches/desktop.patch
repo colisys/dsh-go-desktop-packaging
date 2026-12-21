@@ -14344,17 +14344,17 @@ index 000000000..23a26e51c
 +echo "built $target"
 diff --git a/tooling/build-macos.sh b/tooling/build-macos.sh
 new file mode 100755
-index 000000000..fee6366d4
+index 000000000..e0a0be84d
 --- /dev/null
 +++ b/tooling/build-macos.sh
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,120 @@
 +#!/usr/bin/env bash
-+# Builds the macOS desktop app and zips it:
++# Builds the macOS desktop app and packages it as a DMG:
 +#
 +#   tooling/build-macos.sh [-Out dist]
 +#
 +# Runs on macOS; the host architecture (Intel x86_64 or Apple Silicon arm64) selects the build
-+# target. The zip holds dsh_go.app with data/node/node (Node 22 LTS) bundled.
++# target. The DMG holds dsh_go.app with data/node/node (Node 22 LTS) bundled.
 +set -euo pipefail
 +
 +ROOT=$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -14392,7 +14392,7 @@ index 000000000..fee6366d4
 +  node_sha256=c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741
 +fi
 +
-+for cmd in "$FLUTTER" tar curl shasum lipo codesign ditto; do
++for cmd in "$FLUTTER" tar curl shasum lipo codesign ditto hdiutil; do
 +  command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
 +done
 +
@@ -14459,7 +14459,12 @@ index 000000000..fee6366d4
 +codesign --force --deep --sign - "$release"
 +codesign --verify --deep --strict "$release"
 +
-+target="$OUT/dsh-go-macos-$arch-$version.zip"
++stage=$(mktemp -d "${TMPDIR:-/tmp}/dsh-go-dmg.XXXXXX")
++trap 'rm -rf "$stage"' EXIT
++ditto "$release" "$stage/dsh_go.app"
++ln -s /Applications "$stage/Applications"
++
++target="$OUT/dsh-go-macos-$arch-$version.dmg"
 +rm -f "$target"
-+ditto -c -k --keepParent "$release" "$target"
++hdiutil create -volname "DSH Go" -srcfolder "$stage" -ov -format UDZO "$target"
 +echo "built $target"
