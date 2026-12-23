@@ -1,6 +1,6 @@
 diff --git a/app/lib/desktop/control/control_types.dart b/app/lib/desktop/control/control_types.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..9b7bc32ab1aa41e02d9c73b8c35acf93f7c9e61d
+index 0000000..9b7bc32
 --- /dev/null
 +++ b/app/lib/desktop/control/control_types.dart
 @@ -0,0 +1,280 @@
@@ -286,7 +286,7 @@ index 0000000000000000000000000000000000000000..9b7bc32ab1aa41e02d9c73b8c35acf93
 +}
 diff --git a/app/lib/desktop/control/desktop_backend.dart b/app/lib/desktop/control/desktop_backend.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..42e2b328975896546029442ad5a7b0fd627393d1
+index 0000000..42e2b32
 --- /dev/null
 +++ b/app/lib/desktop/control/desktop_backend.dart
 @@ -0,0 +1,153 @@
@@ -445,7 +445,7 @@ index 0000000000000000000000000000000000000000..42e2b328975896546029442ad5a7b0fd
 +}
 diff --git a/app/lib/desktop/control/desktop_control_host.dart b/app/lib/desktop/control/desktop_control_host.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..22a1d696c74cfeea855b42b8cd7ed885e5bdc094
+index 0000000..22a1d69
 --- /dev/null
 +++ b/app/lib/desktop/control/desktop_control_host.dart
 @@ -0,0 +1,71 @@
@@ -522,7 +522,7 @@ index 0000000000000000000000000000000000000000..22a1d696c74cfeea855b42b8cd7ed885
 +}
 diff --git a/app/lib/desktop/control/desktop_control_server.dart b/app/lib/desktop/control/desktop_control_server.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..0a05c4e9c0e3380e9f8d610e4b86b4f605135838
+index 0000000..0a05c4e
 --- /dev/null
 +++ b/app/lib/desktop/control/desktop_control_server.dart
 @@ -0,0 +1,197 @@
@@ -725,7 +725,7 @@ index 0000000000000000000000000000000000000000..0a05c4e9c0e3380e9f8d610e4b86b4f6
 +}
 diff --git a/app/lib/desktop/control/desktop_control_service.dart b/app/lib/desktop/control/desktop_control_service.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..85e432c36d2f35a1e4a18efc3e9736a1cae3da0e
+index 0000000..85e432c
 --- /dev/null
 +++ b/app/lib/desktop/control/desktop_control_service.dart
 @@ -0,0 +1,673 @@
@@ -1404,7 +1404,7 @@ index 0000000000000000000000000000000000000000..85e432c36d2f35a1e4a18efc3e9736a1
 +}
 diff --git a/app/lib/desktop/control/linux_backend.dart b/app/lib/desktop/control/linux_backend.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..05ff5f8fd6a9b37fd86e971e6c3d3fbdfa50bd9a
+index 0000000..05ff5f8
 --- /dev/null
 +++ b/app/lib/desktop/control/linux_backend.dart
 @@ -0,0 +1,367 @@
@@ -1777,7 +1777,7 @@ index 0000000000000000000000000000000000000000..05ff5f8fd6a9b37fd86e971e6c3d3fbd
 +}
 diff --git a/app/lib/desktop/control/linux_ffi.dart b/app/lib/desktop/control/linux_ffi.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..25f4b52d9d5ec08aa7330110df9fa3de90a2729a
+index 0000000..25f4b52
 --- /dev/null
 +++ b/app/lib/desktop/control/linux_ffi.dart
 @@ -0,0 +1,507 @@
@@ -2290,7 +2290,7 @@ index 0000000000000000000000000000000000000000..25f4b52d9d5ec08aa7330110df9fa3de
 +}
 diff --git a/app/lib/desktop/control/linux_keys.dart b/app/lib/desktop/control/linux_keys.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..68c58fedc392d13805ae96bab4dec5e699b4ef25
+index 0000000..68c58fe
 --- /dev/null
 +++ b/app/lib/desktop/control/linux_keys.dart
 @@ -0,0 +1,59 @@
@@ -2355,7 +2355,7 @@ index 0000000000000000000000000000000000000000..68c58fedc392d13805ae96bab4dec5e6
 +};
 diff --git a/app/lib/desktop/control/linux_worker.dart b/app/lib/desktop/control/linux_worker.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..401c27b8ce96fc4f075f0831ca30b8cd6ea7aa29
+index 0000000..401c27b
 --- /dev/null
 +++ b/app/lib/desktop/control/linux_worker.dart
 @@ -0,0 +1,1535 @@
@@ -3896,7 +3896,7 @@ index 0000000000000000000000000000000000000000..401c27b8ce96fc4f075f0831ca30b8cd
 +}
 diff --git a/app/lib/desktop/control/macos_backend.dart b/app/lib/desktop/control/macos_backend.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..dc92684aec981cb2e8bd7a0527430bc8f1c07190
+index 0000000..dc92684
 --- /dev/null
 +++ b/app/lib/desktop/control/macos_backend.dart
 @@ -0,0 +1,738 @@
@@ -4640,7 +4640,7 @@ index 0000000000000000000000000000000000000000..dc92684aec981cb2e8bd7a0527430bc8
 +};
 diff --git a/app/lib/desktop/control/macos_native.dart b/app/lib/desktop/control/macos_native.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..533fd32131c20378fd8d82547c18bca5c306421f
+index 0000000..533fd32
 --- /dev/null
 +++ b/app/lib/desktop/control/macos_native.dart
 @@ -0,0 +1,669 @@
@@ -5314,7 +5314,7 @@ index 0000000000000000000000000000000000000000..533fd32131c20378fd8d82547c18bca5
 +  external int length;
 +}
 diff --git a/app/lib/main.dart b/app/lib/main.dart
-index 16e604aa505d6f9d007966b3941e9644ba70acf8..f0b4739771f75cbe9a9276cce31e6c52c6654b81 100644
+index 16e604a..f0b4739 100644
 --- a/app/lib/main.dart
 +++ b/app/lib/main.dart
 @@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
@@ -5348,9 +5348,27 @@ index 16e604aa505d6f9d007966b3941e9644ba70acf8..f0b4739771f75cbe9a9276cce31e6c52
      runApp(UncontrolledProviderScope(container: container, child: const DshApp()));
    } else {
      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+diff --git a/app/linux/CMakeLists.txt b/app/linux/CMakeLists.txt
+index 309315c..58a7b56 100644
+--- a/app/linux/CMakeLists.txt
++++ b/app/linux/CMakeLists.txt
+@@ -73,6 +73,13 @@ set_target_properties(${BINARY_NAME}
+ # them to the application.
+ include(flutter/generated_plugins.cmake)
+ 
++# tray_manager still constructs its AppIndicator with app_indicator_new, which
++# newer libayatana-appindicator marks deprecated; keep the plugin buildable
++# under the template's -Werror.
++if(TARGET tray_manager_plugin)
++  target_compile_options(tray_manager_plugin PRIVATE -Wno-error=deprecated-declarations)
++endif()
++
+ 
+ # === Installation ===
+ # By default, "installing" just makes a relocatable bundle in the build
 diff --git a/app/test/desktop/control/desktop_control_host_test.dart b/app/test/desktop/control/desktop_control_host_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..1f6e25fad9e7bc120c13fc6444a3d54ba96b95fb
+index 0000000..1f6e25f
 --- /dev/null
 +++ b/app/test/desktop/control/desktop_control_host_test.dart
 @@ -0,0 +1,54 @@
@@ -5410,7 +5428,7 @@ index 0000000000000000000000000000000000000000..1f6e25fad9e7bc120c13fc6444a3d54b
 +}
 diff --git a/app/test/desktop/control/desktop_control_server_test.dart b/app/test/desktop/control/desktop_control_server_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..4429c6605c7da0d93e9dab64d73c0a1e70f29662
+index 0000000..4429c66
 --- /dev/null
 +++ b/app/test/desktop/control/desktop_control_server_test.dart
 @@ -0,0 +1,221 @@
@@ -5637,7 +5655,7 @@ index 0000000000000000000000000000000000000000..4429c6605c7da0d93e9dab64d73c0a1e
 +}
 diff --git a/app/test/desktop/control/desktop_control_service_test.dart b/app/test/desktop/control/desktop_control_service_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..77326e43a09e67311b55cc9d842a645e4ac5fb48
+index 0000000..77326e4
 --- /dev/null
 +++ b/app/test/desktop/control/desktop_control_service_test.dart
 @@ -0,0 +1,566 @@
@@ -6209,7 +6227,7 @@ index 0000000000000000000000000000000000000000..77326e43a09e67311b55cc9d842a645e
 +}
 diff --git a/app/test/desktop/control/linux_keys_test.dart b/app/test/desktop/control/linux_keys_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9cb7d966eff77f533b4450bc9545c25f59e6a1e
+index 0000000..a9cb7d9
 --- /dev/null
 +++ b/app/test/desktop/control/linux_keys_test.dart
 @@ -0,0 +1,38 @@
@@ -6252,7 +6270,7 @@ index 0000000000000000000000000000000000000000..a9cb7d966eff77f533b4450bc9545c25
 +  });
 +}
 diff --git a/docs/architecture.md b/docs/architecture.md
-index 8d114088b7f79c20f2710843e0d2a26bff78b55a..a8516d17a824fdf19e886acc649933663a4e7148 100644
+index 8d11408..a8516d1 100644
 --- a/docs/architecture.md
 +++ b/docs/architecture.md
 @@ -240,6 +240,7 @@ DeepSeek 对话导入由 `packages/dsh_client/lib/src/deepseek_import_api.dart`
@@ -6264,7 +6282,7 @@ index 8d114088b7f79c20f2710843e0d2a26bff78b55a..a8516d17a824fdf19e886acc64993366
  
  插件包管理的引擎侧改动集中在 `runtime/patches/dsh-plugin-manager.diff`。更新在修改 profile 前重新核对已安装版本，并保留锁内的最终 bundle 选择；取消在恢复文件前确认本次启动的进程组已停止，无法确认时保留运行记录并返回失败。
 diff --git a/docs/design/desktop.md b/docs/design/desktop.md
-index 67b2abdb418ad62d8fc6da5d95854fc2a22fd69c..a6273a218fd352c58b538ecb6d9d654497367399 100644
+index 67b2abd..a6273a2 100644
 --- a/docs/design/desktop.md
 +++ b/docs/design/desktop.md
 @@ -175,3 +175,23 @@ Linux 桌面端与 Windows 共用 `app/lib/desktop/`、独立 Agent 主机和 No
@@ -6292,7 +6310,7 @@ index 67b2abdb418ad62d8fc6da5d95854fc2a22fd69c..a6273a218fd352c58b538ecb6d9d6544
 +- 多显示器与缩放：坐标按观察图像尺寸映射，Linux 目前只在单显示器环境实机验证，多显示器的主屏标注与跨屏坐标尚未实机验证；macOS 的 Retina 缩放按 CGDisplay 像素尺寸与 AX 点数换算，同样缺少真机验证。
 +- GTK 滑块等控件的无障碍 Value/动作语义有限，可能需要按坐标拖动；无障碍树只覆盖观察范围内的可见元素，扫描有节点数、深度和时限上限，超出时会标注已截断。
 diff --git a/runtime/agent-host/README.md b/runtime/agent-host/README.md
-index 633233ba2a5c2d0439519d4f3d630859dbc7ff5a..f2a08e540da0dacfce6318a6995e73d30dda838d 100644
+index 633233b..f2a08e5 100644
 --- a/runtime/agent-host/README.md
 +++ b/runtime/agent-host/README.md
 @@ -78,6 +78,24 @@ agent-host 启动；之后新开的会话会发现它，已经运行的会话保
@@ -6322,7 +6340,7 @@ index 633233ba2a5c2d0439519d4f3d630859dbc7ff5a..f2a08e540da0dacfce6318a6995e73d3
  `lib/vendor/agent-backends` 来自
 diff --git a/runtime/agent-host/lib/agents/desktop-mcp-shim.js b/runtime/agent-host/lib/agents/desktop-mcp-shim.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..6b38761a4549b0b4c200b4d7280585b4baf455be
+index 0000000..6b38761
 --- /dev/null
 +++ b/runtime/agent-host/lib/agents/desktop-mcp-shim.js
 @@ -0,0 +1,107 @@
@@ -6435,7 +6453,7 @@ index 0000000000000000000000000000000000000000..6b38761a4549b0b4c200b4d7280585b4
 +});
 diff --git a/runtime/agent-host/lib/agents/desktop-mcp.js b/runtime/agent-host/lib/agents/desktop-mcp.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..d75f0a3e05775c046d989c7a3c53ce1ad3353a91
+index 0000000..d75f0a3
 --- /dev/null
 +++ b/runtime/agent-host/lib/agents/desktop-mcp.js
 @@ -0,0 +1,141 @@
@@ -6581,7 +6599,7 @@ index 0000000000000000000000000000000000000000..d75f0a3e05775c046d989c7a3c53ce1a
 +  },
 +];
 diff --git a/runtime/agent-host/lib/server.js b/runtime/agent-host/lib/server.js
-index 0883da8d05199b1a5128cfd19bd337bfab72add8..d84054934041c7d66bf870048a89062efa44cc49 100644
+index 0883da8..d840549 100644
 --- a/runtime/agent-host/lib/server.js
 +++ b/runtime/agent-host/lib/server.js
 @@ -14,6 +14,7 @@ import { readInstalled, RUNNER } from './service/install.js';
@@ -6605,7 +6623,7 @@ index 0883da8d05199b1a5128cfd19bd337bfab72add8..d84054934041c7d66bf870048a89062e
    let closing, release, restarting, gateway, remote, autostartReading;
 diff --git a/runtime/tests/agent-host-desktop-mcp.test.mjs b/runtime/tests/agent-host-desktop-mcp.test.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb112e5b9918781ab6d0b32710fa3ecc1aed6435
+index 0000000..cb112e5
 --- /dev/null
 +++ b/runtime/tests/agent-host-desktop-mcp.test.mjs
 @@ -0,0 +1,298 @@
