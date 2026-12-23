@@ -6598,6 +6598,49 @@ index 0000000..d75f0a3
 +    },
 +  },
 +];
+diff --git a/runtime/agent-host/lib/dsh.js b/runtime/agent-host/lib/dsh.js
+index ec65320..93d9438 100644
+--- a/runtime/agent-host/lib/dsh.js
++++ b/runtime/agent-host/lib/dsh.js
+@@ -220,7 +220,7 @@ async function probePosixDesktopLock(home, effectiveEnv, knownPids) {
+ }
+ 
+ /** `dataRoot`: where this host keeps what it knows of the DSH it started (`dsh/`). `home`/`env`/`cliEnv`/`detectExternal`: for tests and shared env caching. */
+-export function createDsh({ dataRoot, home = homedir(), env, cliEnv: sharedCliEnv, startMs = 55_000, detectExternal, webHive }) {
++export function createDsh({ dataRoot, home = homedir(), env, cliEnv: sharedCliEnv, startMs = 70_000, detectExternal, webHive }) {
+   const directory = join(dataRoot, 'dsh'), pidFile = join(directory, 'web.pid'), logFile = join(directory, 'web.log');
+   const remotePidFile = join(home, '.dsh-app-remote', 'web.pid'), remoteLogFile = join(home, '.dsh-app-remote', 'web.log');
+   const cliEnv = env === undefined ? (sharedCliEnv ?? new CliEnvironmentManager({ home })) : undefined;
+@@ -492,10 +492,19 @@ export function createDsh({ dataRoot, home = homedir(), env, cliEnv: sharedCliEn
+     const { primary: have } = await inspectRunning();
+     if (epoch !== lifecycle) throw Object.assign(new Error('DSH start was cancelled'), { code: 'stopped' });
+     if (have) return have;
+-    // A busy child can miss a probe. Keep its pid and launch log until it exits or is explicitly stopped.
++    // A busy child can miss a probe. Give it another chance, then clear it so a retry
++    // launches a fresh process instead of failing until the stale one is killed by hand.
+     const known = probes.get(true);
+     if ((ownedPid && !ownedExited) || (known?.cookie && alive(known.pid))) {
+-      throw Object.assign(new Error('Managed DSH is still running but did not respond'), { code: 'start-failed' });
++      await delay(500);
++      const again = await inspectRunning();
++      if (epoch !== lifecycle) throw Object.assign(new Error('DSH start was cancelled'), { code: 'stopped' });
++      if (again.primary) return again.primary;
++      const stale = (ownedPid && !ownedExited ? ownedPid : undefined) ?? known?.pid;
++      if (stale) await stopProcess(stale);
++      ownedPid = undefined;
++      ownedExited = true;
++      probes.delete(true);
+     }
+     if (webHive?.running()) {
+       throw Object.assign(new Error('WebDSH is connected but did not respond'), { code: 'start-failed' });
+@@ -550,6 +559,7 @@ export function createDsh({ dataRoot, home = homedir(), env, cliEnv: sharedCliEn
+     }
+     if (child.pid && !exited) await stopProcess(child.pid);
+     if (ownedPid === child.pid) { ownedPid = undefined; ownedExited = true; }
++    probes.delete(true);
+     await rm(pidFile, { force: true });
+     if (epoch !== lifecycle) throw Object.assign(new Error('DSH start was cancelled'), { code: 'stopped' });
+     const tail = redactTokens(await readFile(logFile, 'utf8').catch(() => '')).trim().split(/\r?\n/).slice(-5).join('\n');
 diff --git a/runtime/agent-host/lib/server.js b/runtime/agent-host/lib/server.js
 index 0883da8..d840549 100644
 --- a/runtime/agent-host/lib/server.js
@@ -6925,3 +6968,28 @@ index 0000000..cb112e5
 +    await host.close();
 +  }
 +});
+diff --git a/runtime/tests/agent-host-dsh.test.mjs b/runtime/tests/agent-host-dsh.test.mjs
+index 7dbf077..dfd9673 100644
+--- a/runtime/tests/agent-host-dsh.test.mjs
++++ b/runtime/tests/agent-host-dsh.test.mjs
+@@ -151,15 +151,17 @@ test('status and endpoint share one login per launch and only renew after unauth
+   assert.equal(logins, 3);
+ });
+ 
+-test('a busy managed process keeps its pid file instead of spawning a second web', TIMEOUT, async t => {
++test('a busy managed process is replaced by a fresh web instead of blocking start', TIMEOUT, async t => {
+   const undo = cleanup(t);
+   const { root, home, dataRoot } = makeWorkspace(undo);
+   const { bin } = writeFakeDsh(root, STRICT_DSH_SCRIPT.replace('res.statusCode = 401', 'res.statusCode = 503'));
+   const dsh = createDsh({ dataRoot, home, env: { PATH: bin } });
+   undo(() => dsh.stop());
+   const first = await dsh.start();
+-  await assert.rejects(dsh.start(), { code: 'start-failed' });
+-  assert.equal(readFileSync(join(dataRoot, 'dsh', 'web.pid'), 'utf8'), String(first.pid));
++  const second = await dsh.start();
++  assert.notEqual(second.pid, first.pid);
++  assert.equal(readFileSync(join(dataRoot, 'dsh', 'web.pid'), 'utf8'), String(second.pid));
++  assert.throws(() => process.kill(first.pid, 0));
+ });
+ 
+ test('Windows managed web and both ACP scans skip the Desktop private shim even with npm off PATH', { skip: !WINDOWS }, async t => {
