@@ -1268,7 +1268,7 @@ index 0000000000000000000000000000000000000000..172899d467f38dec21303d3a8107c734
 +  }
 +}
 diff --git a/app/linux/CMakeLists.txt b/app/linux/CMakeLists.txt
-index 309315cb2c541bf5fc9bb1638fb85f46ba3be3ed..73c752382d2fdc561314312019574509e810b8a7 100644
+index 58a7b561ac84dda2fe90e1b8e6498d2453e69897..3ec697d45a165eb0bd7ab03c5d149ce4376f33c6 100644
 --- a/app/linux/CMakeLists.txt
 +++ b/app/linux/CMakeLists.txt
 @@ -54,9 +54,27 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
@@ -1299,7 +1299,7 @@ index 309315cb2c541bf5fc9bb1638fb85f46ba3be3ed..73c752382d2fdc561314312019574509
  # Run the Flutter tool portions of the build. This must not be removed.
  add_dependencies(${BINARY_NAME} flutter_assemble)
  
-@@ -93,6 +111,11 @@ set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
+@@ -100,6 +118,11 @@ set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
  install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
    COMPONENT Runtime)
  
@@ -4481,7 +4481,7 @@ index f2a08e540da0dacfce6318a6995e73d30dda838d..fd76a736b1f51e39bd943b3e788cecac
  ## 后端来源
  
 diff --git a/tooling/build-desktop-linux.sh b/tooling/build-desktop-linux.sh
-index 02572fbe2bec5bd861aec41e38d80abe7d6fc653..108fbea55d7156078274487be542a67eb947b85f 100755
+index 02572fbe2bec5bd861aec41e38d80abe7d6fc653..94e4551f45d698c6aa2560f12b802f9cf183d440 100755
 --- a/tooling/build-desktop-linux.sh
 +++ b/tooling/build-desktop-linux.sh
 @@ -154,7 +154,7 @@ host_arch=$(uname -m)
@@ -4523,3 +4523,12 @@ index 02572fbe2bec5bd861aec41e38d80abe7d6fc653..108fbea55d7156078274487be542a67e
    "data/node/node"
    "install-linux.sh"
  )
+@@ -351,7 +360,7 @@ if ((want_appimage)); then
+   appdir="$work_dir/AppDir"
+   mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/256x256/apps"
+   install -Dm755 "$ROOT/tooling/desktop/AppRun" "$appdir/AppRun"
+-  cp -a "$stage_dir/dsh_go" "$stage_dir/lib" "$stage_dir/data" "$appdir/usr/bin/"
++  cp -a "$stage_dir/dsh_go" "$stage_dir/desktop_portal_helper" "$stage_dir/lib" "$stage_dir/data" "$appdir/usr/bin/"
+ 
+   icon_src="$stage_dir/data/flutter_assets/desktop/app_icon.png"
+   install -Dm644 "$icon_src" "$appdir/${APP_ID}.png"
