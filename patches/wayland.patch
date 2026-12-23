@@ -1,0 +1,4525 @@
+diff --git a/app/lib/desktop/control/desktop_control_host.dart b/app/lib/desktop/control/desktop_control_host.dart
+index 22a1d696c74cfeea855b42b8cd7ed885e5bdc094..d5d18546bc97aa538ca5938624d192105fa8e0c9 100644
+--- a/app/lib/desktop/control/desktop_control_host.dart
++++ b/app/lib/desktop/control/desktop_control_host.dart
+@@ -15,7 +15,11 @@ Future<DesktopBackend> createDesktopBackend() async {
+   if (Platform.isLinux) return LinuxDesktopBackend.create();
+   if (Platform.isMacOS) return MacDesktopBackend.create();
+   final platform = Platform.operatingSystem;
+-  return UnsupportedBackend(platform, 'unsupported', '$platform 桌面控制尚未实现；当前支持 Linux X11 与 macOS。');
++  return UnsupportedBackend(
++    platform,
++    'unsupported',
++    '$platform 桌面控制尚未实现；当前支持 Linux（X11 与 xdg-desktop-portal Wayland）和 macOS。',
++  );
+ }
+ 
+ class DesktopControlHost {
+diff --git a/app/lib/desktop/control/desktop_control_service.dart b/app/lib/desktop/control/desktop_control_service.dart
+index 85e432c36d2f35a1e4a18efc3e9736a1cae3da0e..19f33d4c3585eaf6cbf61b5f75e9cb7af302dbbb 100644
+--- a/app/lib/desktop/control/desktop_control_service.dart
++++ b/app/lib/desktop/control/desktop_control_service.dart
+@@ -126,13 +126,12 @@ class DesktopControlService {
+     String? displayId,
+   }) async {
+     final displays = await backend.displays();
+-    if (displays.isEmpty) throw const DesktopControlException('no-display', '没有可用的显示器。');
+     if (windowId != null && windowId.isNotEmpty) {
+       final window = (await backend.windows()).where((w) => w.id == windowId).firstOrNull;
+       if (window == null) {
+         throw DesktopControlException('window-not-found', '找不到窗口 $windowId，请先调用 windows 查看。');
+       }
+-      final display = displays.where((d) => d.id == window.displayId).firstOrNull ?? displays.first;
++      final display = displays.where((d) => d.id == window.displayId).firstOrNull ?? displays.firstOrNull;
+       return (window: window, display: display);
+     }
+     if (displayId != null && displayId.isNotEmpty) {
+@@ -140,7 +139,14 @@ class DesktopControlService {
+       if (display == null) throw DesktopControlException('display-not-found', '找不到屏幕 $displayId。');
+       return (window: null, display: display);
+     }
+-    final active = (await backend.windows()).where((w) => w.active).firstOrNull;
++    final windows = await backend.windows();
++    if (displays.isEmpty) {
++      if (windows.isEmpty) throw const DesktopControlException('no-display', '没有可用的显示器。');
++      // A portal session can contain only selected windows. Use the first one
++      // as the default target instead of requiring a monitor stream.
++      return (window: windows.first, display: null);
++    }
++    final active = windows.where((w) => w.active).firstOrNull;
+     if (active != null) {
+       final display = displays.where((d) => d.id == active.displayId).firstOrNull ?? displays.first;
+       return (window: active, display: display);
+@@ -160,7 +166,10 @@ class DesktopControlService {
+     if (!permissions.canCapture) {
+       throw const DesktopControlException('permission-required', '没有屏幕录制权限，请先调用 permissions(request:true) 并按系统提示授权。');
+     }
+-    final bounds = window?.bounds ?? display!.bounds;
++    final bounds = window?.bounds ?? display?.bounds;
++    if (bounds == null) {
++      throw const DesktopControlException('no-display', '没有可用的显示器或共享窗口。');
++    }
+     if (bounds.width <= 0 || bounds.height <= 0) {
+       throw const DesktopControlException('bad-target', '目标窗口或屏幕没有可截图的区域（可能已最小化）。');
+     }
+@@ -196,7 +205,7 @@ class DesktopControlService {
+       id: id,
+       target: window != null ? '窗口「${_truncate(window.title, 60)}」' : '屏幕 ${display!.id}',
+       windowId: window?.id,
+-      displayId: display!.id,
++      displayId: display?.id ?? window?.displayId ?? 'portal',
+       bounds: bounds,
+       imageWidth: captured.width,
+       imageHeight: captured.height,
+diff --git a/app/lib/desktop/control/linux_backend.dart b/app/lib/desktop/control/linux_backend.dart
+index 05ff5f8fd6a9b37fd86e971e6c3d3fbdfa50bd9a..f2fa3c0bc293e0565b4dbecefc57a935b83d64b4 100644
+--- a/app/lib/desktop/control/linux_backend.dart
++++ b/app/lib/desktop/control/linux_backend.dart
+@@ -1,7 +1,7 @@
+-// The Linux backend: runs the X11/AT-SPI worker in its own isolate and exposes it
+-// through the platform-neutral DesktopBackend contract. X11 sessions are
+-// supported; a Wayland-only session has no backend yet and is reported as
+-// unsupported instead of failing later.
++// The Linux backend: X11/AT-SPI runs in its own isolate; Wayland sessions use
++// the xdg-desktop-portal helper (see wayland_backend.dart). When the portal is
++// unavailable, an XWayland DISPLAY is used as a transparent fallback; a pure
++// Wayland session without the portal is reported as unsupported.
+ 
+ import 'dart:async';
+ import 'dart:io';
+@@ -12,9 +12,27 @@ import 'dart:ui' show Offset;
+ import 'control_types.dart';
+ import 'desktop_backend.dart';
+ import 'linux_worker.dart';
++import 'wayland_backend.dart';
++
++/// Whether the Linux desktop session should try the Wayland portal first.
++/// An explicit X11 session type wins even if a Wayland socket is inherited, so
++/// X11/XWayland window control is preserved when the session is X11.
++bool linuxWaylandSession(Map<String, String> env) {
++  final sessionType = (env['XDG_SESSION_TYPE'] ?? '').toLowerCase();
++  if (sessionType == 'x11') return false;
++  return sessionType == 'wayland' || (env['WAYLAND_DISPLAY'] ?? '').isNotEmpty;
++}
+ 
+ class LinuxDesktopBackend implements DesktopBackend {
+-  LinuxDesktopBackend._(this._isolate, this._send, this._receive, this._session, this._pending, this._subscription);
++  LinuxDesktopBackend._(
++    this._isolate,
++    this._send,
++    this._receive,
++    this._session,
++    this._pending,
++    this._subscription,
++    this._fallbackNote,
++  );
+ 
+   final Isolate _isolate;
+   final SendPort _send;
+@@ -22,6 +40,7 @@ class LinuxDesktopBackend implements DesktopBackend {
+   final String _session;
+   final Map<int, Completer<Object?>> _pending;
+   final StreamSubscription<dynamic> _subscription;
++  final String? _fallbackNote;
+   int _nextId = 0;
+   bool _disposed = false;
+   bool _dead = false;
+@@ -35,12 +54,21 @@ class LinuxDesktopBackend implements DesktopBackend {
+   static Future<DesktopBackend> create() async {
+     final env = Platform.environment;
+     final display = env['DISPLAY'] ?? '';
+-    final waylandSession =
+-        (env['WAYLAND_DISPLAY'] ?? '').isNotEmpty || (env['XDG_SESSION_TYPE'] ?? '').toLowerCase() == 'wayland';
+-    if (display.isEmpty) {
+-      if (waylandSession) {
+-        return UnsupportedBackend('linux', 'wayland', 'Wayland 原生会话尚未支持；当前仅支持 X11（或 XWayland 下的 X11 窗口）。');
++    final waylandSession = linuxWaylandSession(env);
++    String? fallbackNote;
++    if (waylandSession) {
++      final executable = '${File(Platform.resolvedExecutable).parent.path}/desktop_portal_helper';
++      try {
++        return await WaylandDesktopBackend.create(executable: executable);
++      } on Object catch (error) {
++        final reason = error is DesktopControlException ? error.message : '$error';
++        if (display.isEmpty) {
++          return UnsupportedBackend('linux', 'wayland', 'Wayland 原生桌面控制不可用：$reason');
++        }
++        fallbackNote = 'Wayland portal 不可用，已回退到 XWayland/X11 窗口控制：$reason';
+       }
++    }
++    if (display.isEmpty) {
+       return UnsupportedBackend('linux', 'unsupported', '没有 DISPLAY，无法连接 X11 显示器。');
+     }
+     final receive = ReceivePort();
+@@ -111,7 +139,7 @@ class LinuxDesktopBackend implements DesktopBackend {
+       // an unsupported backend rather than break app startup.
+       final permissions = await call('permissions', const {}).timeout(const Duration(seconds: 10));
+       final session = (permissions as Map)['session'] as String? ?? (waylandSession ? 'xwayland' : 'x11');
+-      final backend = LinuxDesktopBackend._(isolate, send, receive, session, pending, subscription);
++      final backend = LinuxDesktopBackend._(isolate, send, receive, session, pending, subscription, fallbackNote);
+       backend._nextId = nextId;
+       created = backend;
+       return backend;
+@@ -120,7 +148,11 @@ class LinuxDesktopBackend implements DesktopBackend {
+       receive.close();
+       isolate?.kill(priority: Isolate.immediate);
+       if (waylandSession) {
+-        return UnsupportedBackend('linux', 'wayland', 'Wayland 原生会话尚未支持：无法建立 X11 桌面控制。');
++        return UnsupportedBackend(
++          'linux',
++          'wayland',
++          'Wayland 原生桌面控制不可用，XWayland 回退也失败：${fallbackNote == null ? '' : '$fallbackNote；'}$error',
++        );
+       }
+       return UnsupportedBackend('linux', 'unsupported', '无法启动 Linux 桌面控制：$error');
+     }
+@@ -321,7 +353,7 @@ class LinuxDesktopBackend implements DesktopBackend {
+       screen: _state(map['screen']),
+       accessibility: _state(map['accessibility']),
+       treeAvailable: map['treeAvailable'] == true,
+-      notes: List<String>.from(map['notes'] as List? ?? const []),
++      notes: [...List<String>.from(map['notes'] as List? ?? const []), ?_fallbackNote],
+     );
+   }
+ 
+diff --git a/app/lib/desktop/control/wayland_backend.dart b/app/lib/desktop/control/wayland_backend.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..7119033b121bb11e2999b19e71f5bd6c21e158c4
+--- /dev/null
++++ b/app/lib/desktop/control/wayland_backend.dart
+@@ -0,0 +1,367 @@
++// The Wayland desktop backend. A local helper process owns one RemoteDesktop
++// portal session (with ScreenCast sources) and performs PipeWire captures. This
++// backend maps the portal's selected streams onto the platform-neutral desktop
++// rectangles and sends input to the stream that contains the requested point.
++
++import 'dart:ui' show Offset;
++
++import 'package:image/image.dart' as img;
++
++import 'control_types.dart';
++import 'desktop_backend.dart';
++import 'wayland_keys.dart';
++import 'wayland_portal.dart';
++import 'wayland_portal_process.dart';
++
++class WaylandDesktopBackend implements DesktopBackend {
++  WaylandDesktopBackend(this._bridge);
++
++  final WaylandPortalBridge _bridge;
++  WaylandPortalLayout? _layout;
++  bool _disposed = false;
++
++  @override
++  String get platform => 'linux';
++
++  @override
++  String get session => 'wayland';
++
++  /// Starts the native helper and verifies that the portal interfaces and
++  /// GStreamer plugins are present. Throws a [DesktopControlException] when the
++  /// portal is unusable so the Linux backend can fall back to X11/XWayland.
++  static Future<WaylandDesktopBackend> create({required String executable}) async {
++    final bridge = await WaylandPortalProcess.start(executable: executable);
++    try {
++      final status = await bridge.status();
++      if (!status.usable) {
++        final reason = status.note.isNotEmpty ? status.note : '桌面 portal 或 GStreamer 不可用。';
++        throw DesktopControlException('wayland-unavailable', 'Wayland 桌面控制不可用：$reason');
++      }
++      return WaylandDesktopBackend(bridge);
++    } on Object {
++      await bridge.dispose();
++      rethrow;
++    }
++  }
++
++  @override
++  Future<DesktopPermissions> permissions() async {
++    _ensureReady();
++    final status = await _bridge.status();
++    if (!status.active) _layout = null;
++    return _permissionsFromStatus(status);
++  }
++
++  @override
++  Future<DesktopPermissions> requestPermissions() async {
++    _ensureReady();
++    try {
++      final streams = await _bridge.authorize();
++      if (streams.isEmpty) {
++        throw const DesktopControlException('portal-failed', '没有选择要共享的屏幕或窗口。');
++      }
++      _layout = buildWaylandPortalLayout(streams);
++      final status = await _bridge.status();
++      if (!status.active) {
++        _layout = null;
++        throw const DesktopControlException('permission-required', '桌面 portal 会话没有保持激活；请重新请求授权。');
++      }
++      return _permissionsFromStatus(status);
++    } on DesktopControlException catch (error) {
++      _layout = null;
++      if (error.code == 'portal-cancelled' || error.code == 'portal-timeout') {
++        return DesktopPermissions(
++          platform: platform,
++          session: session,
++          input: DesktopPermissionState.denied,
++          screen: DesktopPermissionState.denied,
++          accessibility: DesktopPermissionState.unsupported,
++          notes: [error.message, '需要时可再次调用 permissions(request:true) 重新发起授权。', ..._fixedNotes()],
++        );
++      }
++      rethrow;
++    }
++  }
++
++  @override
++  Future<List<DesktopDisplay>> displays() async => (await _requireLayout()).displays;
++
++  @override
++  Future<List<DesktopWindow>> windows() async => (await _requireLayout()).windows;
++
++  @override
++  Future<CapturedImage> capture(DesktopRect bounds, {String? windowId}) async {
++    final layout = await _requireLayout();
++    final target = _captureTarget(layout, bounds, windowId);
++    final captured = await _bridgeCall(() => _bridge.capture(target.stream.node));
++    return _cropCaptured(captured, target, bounds);
++  }
++
++  @override
++  Future<DesktopElementScan> elements(DesktopRect bounds, {String? windowId}) async => const DesktopElementScan(
++    elements: [],
++    accessibility: DesktopAccessibility.none,
++    note: 'Wayland portal 不提供无障碍元素树；请读截图后用坐标操作。',
++  );
++
++  @override
++  Future<bool> performAction(DesktopElement element, String action) async => false;
++
++  @override
++  Future<bool> setText(DesktopElement element, String text) async => false;
++
++  @override
++  void releaseElement(DesktopElement element) {}
++
++  @override
++  Future<void> activateWindow(String windowId) async {
++    // RemoteDesktop input follows the compositor's current focus and the portal
++    // has no API to raise a selected window. This is intentionally a no-op; the
++    // permissions notes state the limitation.
++    _ensureReady();
++  }
++
++  @override
++  Future<void> pointerMove(Offset point) async {
++    final target = await _pointTarget(point);
++    await _bridgeCall(() => _bridge.pointer(target.stream.node, target.x, target.y));
++  }
++
++  @override
++  Future<void> click(Offset point, {DesktopClickButton button = DesktopClickButton.left, int count = 1}) async {
++    final target = await _pointTarget(point);
++    await _bridgeCall(
++      () =>
++          _bridge.click(target.stream.node, target.x, target.y, button: _buttonCode(button), count: count.clamp(1, 3)),
++    );
++  }
++
++  @override
++  Future<void> hold(
++    Offset point, {
++    DesktopClickButton button = DesktopClickButton.left,
++    Duration duration = const Duration(milliseconds: 600),
++  }) async {
++    final target = await _pointTarget(point);
++    await _bridgeCall(
++      () => _bridge.hold(
++        target.stream.node,
++        target.x,
++        target.y,
++        button: _buttonCode(button),
++        durationMs: duration.inMilliseconds,
++      ),
++    );
++  }
++
++  @override
++  Future<void> scroll(Offset point, DesktopScrollDirection direction, {int amount = 3}) async {
++    final target = await _pointTarget(point);
++    final steps = amount.clamp(1, 20);
++    final (axis, signedSteps) = switch (direction) {
++      DesktopScrollDirection.up => (0, -steps),
++      DesktopScrollDirection.down => (0, steps),
++      DesktopScrollDirection.left => (1, -steps),
++      DesktopScrollDirection.right => (1, steps),
++    };
++    await _bridgeCall(() => _bridge.scroll(target.stream.node, target.x, target.y, axis, signedSteps));
++  }
++
++  @override
++  Future<void> drag(Offset from, Offset to, {Duration duration = const Duration(milliseconds: 350)}) async {
++    final layout = await _requireLayout();
++    final start = _pointInLayout(layout, from);
++    final end = _pointInLayout(layout, to);
++    if (start.stream.node != end.stream.node) {
++      throw const DesktopControlException('unsupported', 'Wayland portal 不支持跨屏幕或跨窗口的拖动；请在同一个观测内拖动。');
++    }
++    await _bridgeCall(() => _bridge.drag(start.stream.node, start.x, start.y, end.x, end.y, duration.inMilliseconds));
++  }
++
++  @override
++  Future<void> key(String combination) async {
++    final ({int keysym, List<int> modifiers}) parsed;
++    try {
++      parsed = keysymsForCombination(combination);
++    } on FormatException catch (error) {
++      throw DesktopControlException('bad-argument', error.message);
++    }
++    await _bridgeCall(() => _bridge.key(parsed.keysym, parsed.modifiers));
++  }
++
++  @override
++  Future<void> typeText(String text) async {
++    await _bridgeCall(() => _bridge.typeText(text));
++  }
++
++  @override
++  Future<void> dispose() async {
++    if (_disposed) return;
++    _disposed = true;
++    _layout = null;
++    await _bridge.dispose();
++  }
++
++  DesktopPermissions _permissionsFromStatus(PortalStatus status) {
++    DesktopPermissionState input;
++    DesktopPermissionState screen;
++    if (!status.usable) {
++      input = DesktopPermissionState.unsupported;
++      screen = DesktopPermissionState.unsupported;
++    } else if (status.active) {
++      input = status.input ? DesktopPermissionState.granted : DesktopPermissionState.unsupported;
++      screen = status.screen ? DesktopPermissionState.granted : DesktopPermissionState.unsupported;
++    } else {
++      input = DesktopPermissionState.notDetermined;
++      screen = DesktopPermissionState.notDetermined;
++    }
++    final notes = <String>[];
++    if (status.note.isNotEmpty) notes.add(status.note);
++    notes.addAll(_fixedNotes());
++    if (status.active && _layout != null && !_layout!.hasMonitors) {
++      notes.add('当前 portal 会话只选择了窗口，没有共享显示器；screen 需要指定 window，或由工具选择第一个共享窗口。');
++    }
++    return DesktopPermissions(
++      platform: platform,
++      session: session,
++      input: input,
++      screen: screen,
++      accessibility: DesktopPermissionState.unsupported,
++      treeAvailable: false,
++      notes: notes,
++    );
++  }
++
++  List<String> _fixedNotes() => [
++    'Wayland 下通过 xdg-desktop-portal 请求授权；首次截图或输入前需调用 permissions(request:true)。',
++    'portal 只暴露用户选择共享的屏幕和窗口，不提供全局窗口枚举、窗口激活或无障碍元素树。',
++    '键盘输入发送到当前焦点，所选窗口不会被强制激活；光标是否嵌入截图由合成器决定。',
++    if (_layout?.hasWindows == true) '所选窗口的全局位置是工具虚拟排列；portal 不提供真实窗口坐标。若合成器未返回窗口逻辑尺寸，会使用首帧像素尺寸估算，HiDPI 或缩放时坐标可能偏差。',
++  ];
++
++  Future<WaylandPortalLayout> _requireLayout() async {
++    _ensureReady();
++    final status = await _bridge.status();
++    if (!status.active) {
++      _layout = null;
++      throw const DesktopControlException(
++        'permission-required',
++        'Wayland portal 会话尚未授权或已被关闭；请调用 permissions(request:true) 重新授权。',
++      );
++    }
++    var layout = _layout;
++    if (layout == null) {
++      // A session can already be active when the Dart side has no cached
++      // layout (for example after the helper outlived an older connection).
++      // AUTHORIZE returns the existing streams without showing a second dialog.
++      final streams = await _bridgeCall(() => _bridge.authorize());
++      if (streams.isEmpty) {
++        throw const DesktopControlException('portal-failed', '当前 portal 会话没有共享流。');
++      }
++      layout = buildWaylandPortalLayout(streams);
++      _layout = layout;
++    }
++    return layout;
++  }
++
++  PortalStreamPlacement _captureTarget(WaylandPortalLayout layout, DesktopRect bounds, String? windowId) {
++    if (windowId != null) {
++      for (final placement in layout.placements) {
++        if (placement.stream.isWindow && 'w${placement.stream.node}' == windowId) {
++          _checkCapturedRegion(placement, bounds);
++          return placement;
++        }
++      }
++      throw DesktopControlException('window-not-found', '找不到共享窗口 $windowId。');
++    }
++    final intersects = <PortalStreamPlacement>[];
++    for (final placement in layout.placements) {
++      final clipped = placement.bounds.intersect(bounds);
++      if (clipped.width > 0 && clipped.height > 0) intersects.add(placement);
++    }
++    if (intersects.isEmpty) {
++      throw const DesktopControlException('bad-target', '截图区域不在当前 portal 共享的屏幕或窗口内。');
++    }
++    if (intersects.length > 1) {
++      throw const DesktopControlException('unsupported', 'Wayland portal 一次只能截取一个共享屏幕或窗口；请分别截图。');
++    }
++    final target = intersects.first;
++    _checkCapturedRegion(target, bounds);
++    return target;
++  }
++
++  void _checkCapturedRegion(PortalStreamPlacement target, DesktopRect bounds) {
++    final clipped = target.bounds.intersect(bounds);
++    if (clipped.width <= 0 || clipped.height <= 0) {
++      throw const DesktopControlException('bad-target', '截图区域与共享屏幕或窗口没有重叠。');
++    }
++    if (clipped.width + 0.01 < bounds.width || clipped.height + 0.01 < bounds.height) {
++      throw const DesktopControlException('unsupported', 'Wayland portal 不支持跨出所选屏幕或窗口的截图区域。');
++    }
++  }
++
++  CapturedImage _cropCaptured(PortalCapture captured, PortalStreamPlacement target, DesktopRect requested) {
++    final whole =
++        (requested.x - target.bounds.x).abs() < 0.01 &&
++        (requested.y - target.bounds.y).abs() < 0.01 &&
++        (requested.width - target.bounds.width).abs() < 0.01 &&
++        (requested.height - target.bounds.height).abs() < 0.01;
++    if (whole) return CapturedImage(png: captured.png, width: captured.width, height: captured.height);
++
++    final image = img.decodePng(captured.png);
++    if (image == null) {
++      throw const DesktopControlException('capture-failed', '无法解码 Wayland 截图，不能裁剪请求区域。');
++    }
++    final scaleX = captured.width / target.bounds.width;
++    final scaleY = captured.height / target.bounds.height;
++    final left = ((requested.x - target.bounds.x) * scaleX).floor().clamp(0, captured.width - 1);
++    final top = ((requested.y - target.bounds.y) * scaleY).floor().clamp(0, captured.height - 1);
++    final right = ((requested.right - target.bounds.x) * scaleX).ceil().clamp(left + 1, captured.width);
++    final bottom = ((requested.bottom - target.bounds.y) * scaleY).ceil().clamp(top + 1, captured.height);
++    final cropped = img.copyCrop(image, x: left, y: top, width: right - left, height: bottom - top);
++    return CapturedImage(png: img.encodePng(cropped), width: cropped.width, height: cropped.height);
++  }
++
++  Future<({PortalStreamInfo stream, double x, double y})> _pointTarget(Offset point) async {
++    final layout = await _requireLayout();
++    return _pointInLayout(layout, point);
++  }
++
++  ({PortalStreamInfo stream, double x, double y}) _pointInLayout(WaylandPortalLayout layout, Offset point) {
++    final placement = layout.placementForPoint(point.dx, point.dy);
++    if (placement == null) {
++      throw const DesktopControlException('outside-bounds', '坐标不在当前 portal 共享的屏幕或窗口内。');
++    }
++    final x = (point.dx - placement.bounds.x) * placement.stream.logicalWidth / placement.bounds.width;
++    final y = (point.dy - placement.bounds.y) * placement.stream.logicalHeight / placement.bounds.height;
++    return (stream: placement.stream, x: x, y: y);
++  }
++
++  static int _buttonCode(DesktopClickButton button) => switch (button) {
++    DesktopClickButton.left => 0x110,
++    DesktopClickButton.right => 0x111,
++    DesktopClickButton.middle => 0x112,
++  };
++
++  Future<T> _bridgeCall<T>(Future<T> Function() action) async {
++    try {
++      return await action();
++    } on DesktopControlException catch (error) {
++      if (error.code == 'no-session') {
++        _layout = null;
++        throw const DesktopControlException(
++          'permission-required',
++          'Wayland portal 会话已关闭或尚未授权；请调用 permissions(request:true) 重新授权。',
++        );
++      }
++      if (error.code == 'portal-cancelled') {
++        throw DesktopControlException('permission-required', error.message);
++      }
++      rethrow;
++    }
++  }
++
++  void _ensureReady() {
++    if (_disposed) throw const DesktopControlException('unsupported', 'Wayland 桌面控制已关闭。');
++  }
++}
+diff --git a/app/lib/desktop/control/wayland_keys.dart b/app/lib/desktop/control/wayland_keys.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..1961a1b0239429165d61e0be67d06b5f27ab8225
+--- /dev/null
++++ b/app/lib/desktop/control/wayland_keys.dart
+@@ -0,0 +1,93 @@
++// X11 keysyms for the Wayland RemoteDesktop portal. The portal's
++// NotifyKeyboardKeysym sends symbols rather than physical keycodes, so the same
++// combination parser as X11 can be reused and each token only needs a keysym.
++
++import 'linux_keys.dart';
++
++const Map<String, int> _namedKeysyms = {
++  'Return': 0xff0d,
++  'Escape': 0xff1b,
++  'BackSpace': 0xff08,
++  'Delete': 0xffff,
++  'Tab': 0xff09,
++  'space': 0x0020,
++  'Up': 0xff52,
++  'Down': 0xff54,
++  'Left': 0xff51,
++  'Right': 0xff53,
++  'Home': 0xff50,
++  'End': 0xff57,
++  'Page_Up': 0xff55,
++  'Page_Down': 0xff56,
++  'Insert': 0xff63,
++  'Print': 0xff61,
++  'Menu': 0xff67,
++  'Pause': 0xff13,
++  'Sys_Req': 0xff15,
++  'Break': 0xff6b,
++  'Clear': 0xff0b,
++  'Cancel': 0xff69,
++  'Help': 0xff6a,
++  'Execute': 0xff62,
++  'Select': 0xff60,
++  'Undo': 0xff65,
++  'Redo': 0xff66,
++  'Find': 0xff68,
++  'Control_L': 0xffe3,
++  'Control_R': 0xffe4,
++  'Shift_L': 0xffe1,
++  'Shift_R': 0xffe2,
++  'Alt_L': 0xffe9,
++  'Alt_R': 0xffea,
++  'Meta_L': 0xffe7,
++  'Meta_R': 0xffe8,
++  'Super_L': 0xffeb,
++  'Super_R': 0xffec,
++  'Caps_Lock': 0xffe5,
++  'Shift_Lock': 0xffe6,
++  'Num_Lock': 0xff7f,
++  'Scroll_Lock': 0xff14,
++  'Mode_switch': 0xff7e,
++  'ISO_Level3_Shift': 0xfe03,
++  'KP_Enter': 0xff8d,
++  'KP_Tab': 0xff89,
++  'KP_Insert': 0xff9e,
++  'KP_Delete': 0xff9f,
++  'KP_Home': 0xff95,
++  'KP_End': 0xff9c,
++  'KP_Page_Up': 0xff9a,
++  'KP_Page_Down': 0xff9b,
++  'KP_Up': 0xff97,
++  'KP_Down': 0xff99,
++  'KP_Left': 0xff96,
++  'KP_Right': 0xff98,
++};
++
++/// Keysym for a canonical key token. Printable characters use their Unicode
++/// codepoint (ASCII directly, everything else as the X11 Unicode range), while
++/// named keys come from the table above.
++int keysymForToken(String token) {
++  final runes = token.runes;
++  if (runes.length == 1) {
++    final rune = runes.first;
++    if (rune <= 0x7e) return rune;
++    return 0x01000000 | rune;
++  }
++  final named = _namedKeysyms[token];
++  if (named != null) return named;
++  if (RegExp(r'^F([1-9]|1[0-2])$').hasMatch(token)) {
++    final number = int.parse(token.substring(1));
++    return 0xffbe + number - 1;
++  }
++  throw FormatException('Wayland 下无法识别的按键：$token');
++}
++
++/// A shortcut split into its main keysym and modifier keysyms, in the order
++/// they should be pressed.
++({int keysym, List<int> modifiers}) keysymsForCombination(String combination) {
++  final parsed = parseKeyCombination(combination);
++  return (
++    keysym: keysymForToken(parsed.key),
++    modifiers: [for (final modifier in parsed.modifiers) keysymForToken(modifier)],
++  );
++}
+diff --git a/app/lib/desktop/control/wayland_portal.dart b/app/lib/desktop/control/wayland_portal.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..60cc99c58c715ff142cdff0d12321c31b8dd825c
+--- /dev/null
++++ b/app/lib/desktop/control/wayland_portal.dart
+@@ -0,0 +1,204 @@
++// Shared pieces of the Wayland desktop backend: the portal helper's stream
++// metadata, the virtual desktop layout used for screenshots and coordinates,
++// and the transport contract the helper process implements. The layout code is
++// pure so it can be tested without a compositor or a portal dialog.
++
++import 'dart:typed_data';
++import 'dart:ui' show Offset;
++
++import 'control_types.dart';
++
++class PortalStatus {
++  const PortalStatus({
++    required this.portalAvailable,
++    required this.usable,
++    required this.gstReady,
++    required this.active,
++    required this.input,
++    required this.screen,
++    this.note = '',
++  });
++
++  final bool portalAvailable;
++  final bool usable;
++  final bool gstReady;
++  final bool active;
++  final bool input;
++  final bool screen;
++  final String note;
++}
++
++class PortalStreamInfo {
++  const PortalStreamInfo({
++    required this.node,
++    required this.id,
++    required this.sourceType,
++    required this.hasPosition,
++    required this.positionX,
++    required this.positionY,
++    required this.logicalWidth,
++    required this.logicalHeight,
++    required this.pixelWidth,
++    required this.pixelHeight,
++  });
++
++  final int node;
++  final String id;
++  final int sourceType;
++  final bool hasPosition;
++  final int positionX;
++  final int positionY;
++  final int logicalWidth;
++  final int logicalHeight;
++  final int pixelWidth;
++  final int pixelHeight;
++
++  bool get isWindow => sourceType == 2;
++
++  bool get isMonitor => !isWindow;
++}
++
++class PortalCapture {
++  const PortalCapture({required this.png, required this.width, required this.height});
++
++  final Uint8List png;
++  final int width;
++  final int height;
++}
++
++class PortalStreamPlacement {
++  const PortalStreamPlacement({required this.stream, required this.bounds});
++
++  final PortalStreamInfo stream;
++  final DesktopRect bounds;
++}
++
++class WaylandPortalLayout {
++  const WaylandPortalLayout({required this.placements, required this.displays, required this.windows});
++
++  final List<PortalStreamPlacement> placements;
++  final List<DesktopDisplay> displays;
++  final List<DesktopWindow> windows;
++
++  bool get hasMonitors => displays.isNotEmpty;
++  bool get hasWindows => windows.isNotEmpty;
++
++  PortalStreamPlacement? placementForPoint(double x, double y) {
++    for (final placement in placements) {
++      if (placement.bounds.contains(Offset(x, y))) return placement;
++    }
++    return null;
++  }
++}
++
++/// Builds the virtual desktop layout used by the portal backend. Monitors keep
++/// the compositor-provided position when every selected monitor has one;
++/// otherwise they are laid out left to right. Selected windows are placed below
++/// the monitor area because the portal does not expose window positions — these
++/// bounds are virtual and only used to map input back to the selected stream.
++WaylandPortalLayout buildWaylandPortalLayout(List<PortalStreamInfo> streams) {
++  final monitors = streams.where((stream) => stream.isMonitor).toList();
++  final windows = streams.where((stream) => stream.isWindow).toList();
++  final placements = <PortalStreamPlacement>[];
++  final displays = <DesktopDisplay>[];
++
++  final useReportedPositions = monitors.isNotEmpty && monitors.every((stream) => stream.hasPosition);
++  var cursorX = 0.0;
++  var minX = 0.0;
++  var minY = 0.0;
++  var maxRight = 0.0;
++  var maxBottom = 0.0;
++  var haveMonitor = false;
++  for (var i = 0; i < monitors.length; i++) {
++    final stream = monitors[i];
++    final DesktopRect bounds;
++    if (useReportedPositions) {
++      bounds = DesktopRect(
++        stream.positionX.toDouble(),
++        stream.positionY.toDouble(),
++        stream.logicalWidth.toDouble(),
++        stream.logicalHeight.toDouble(),
++      );
++    } else {
++      bounds = DesktopRect(cursorX, 0, stream.logicalWidth.toDouble(), stream.logicalHeight.toDouble());
++      cursorX = bounds.right + 16;
++    }
++    placements.add(PortalStreamPlacement(stream: stream, bounds: bounds));
++    displays.add(
++      DesktopDisplay(
++        id: 'd${stream.node}',
++        name: '显示器 ${stream.id}',
++        bounds: bounds,
++        pixelWidth: stream.pixelWidth > 0 ? stream.pixelWidth : stream.logicalWidth,
++        pixelHeight: stream.pixelHeight > 0 ? stream.pixelHeight : stream.logicalHeight,
++        primary: i == 0,
++      ),
++    );
++    if (!haveMonitor) {
++      minX = bounds.x;
++      minY = bounds.y;
++      maxRight = bounds.right;
++      maxBottom = bounds.bottom;
++      haveMonitor = true;
++    } else {
++      if (bounds.x < minX) minX = bounds.x;
++      if (bounds.y < minY) minY = bounds.y;
++      if (bounds.right > maxRight) maxRight = bounds.right;
++      if (bounds.bottom > maxBottom) maxBottom = bounds.bottom;
++    }
++  }
++
++  final windowOriginX = haveMonitor ? minX : 0.0;
++  var windowY = haveMonitor ? maxBottom + 32 : 0.0;
++  final windowDisplayId = displays.isEmpty ? 'portal' : displays.first.id;
++  final result = <DesktopWindow>[];
++  for (var i = 0; i < windows.length; i++) {
++    final stream = windows[i];
++    final bounds = DesktopRect(windowOriginX, windowY, stream.logicalWidth.toDouble(), stream.logicalHeight.toDouble());
++    windowY = bounds.bottom + 24;
++    placements.add(PortalStreamPlacement(stream: stream, bounds: bounds));
++    final window = DesktopWindow(
++      id: 'w${stream.node}',
++      title: stream.id.isEmpty ? '共享窗口 ${stream.node}' : '共享窗口 ${stream.id}',
++      app: 'Wayland 共享窗口',
++      toolkit: 'wayland-portal',
++      bounds: bounds,
++      displayId: windowDisplayId,
++      active: false,
++      accessibility: DesktopAccessibility.none,
++      accessibilityNote: 'portal 不提供窗口激活或无障碍元素树；键盘输入发送到当前焦点。',
++    );
++    result.add(window);
++  }
++
++  return WaylandPortalLayout(placements: placements, displays: displays, windows: result);
++}
++
++/// The low-level operations the backend needs from the portal helper process.
++/// Tests substitute an in-memory implementation.
++abstract class WaylandPortalBridge {
++  Future<PortalStatus> status();
++
++  /// Opens the portal consent flow. Returns the selected streams. When the
++  /// session is already authorized this returns the existing streams without
++  /// showing another dialog.
++  Future<List<PortalStreamInfo>> authorize();
++
++  Future<PortalCapture> capture(int node);
++
++  Future<void> pointer(int node, double x, double y);
++
++  Future<void> click(int node, double x, double y, {required int button, required int count});
++
++  Future<void> hold(int node, double x, double y, {required int button, required int durationMs});
++
++  Future<void> scroll(int node, double x, double y, int axis, int steps);
++
++  Future<void> drag(int node, double fromX, double fromY, double toX, double toY, int durationMs);
++
++  Future<void> key(int keysym, List<int> modifiers);
++
++  Future<void> typeText(String text);
++
++  Future<void> dispose();
++}
+diff --git a/app/lib/desktop/control/wayland_portal_process.dart b/app/lib/desktop/control/wayland_portal_process.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..172899d467f38dec21303d3a8107c734fb90ff28
+--- /dev/null
++++ b/app/lib/desktop/control/wayland_portal_process.dart
+@@ -0,0 +1,397 @@
++// Runs the native desktop_portal_helper executable and speaks its
++// tab-separated line protocol. The helper owns the portal session and uses
++// GStreamer/PipeWire for frames, so no GLib or GStreamer FFI is needed here.
++
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:typed_data';
++
++import 'control_types.dart';
++import 'wayland_portal.dart';
++
++PortalStatus parsePortalStatusPayload(String payload) {
++  final fields = <String, String>{};
++  for (final line in const LineSplitter().convert(payload)) {
++    final index = line.indexOf('=');
++    if (index < 0) continue;
++    fields[line.substring(0, index)] = line.substring(index + 1);
++  }
++  final noteEncoded = fields['note'] ?? '';
++  var note = '';
++  if (noteEncoded.isNotEmpty) {
++    try {
++      note = utf8.decode(base64.decode(noteEncoded));
++    } on Object {
++      note = '';
++    }
++  }
++  return PortalStatus(
++    portalAvailable: fields['portal'] == '1',
++    usable: fields['usable'] == '1',
++    gstReady: fields['gst'] == '1',
++    active: fields['session'] == '1',
++    input: fields['input'] == '1',
++    screen: fields['screen'] == '1',
++    note: note,
++  );
++}
++
++List<PortalStreamInfo> parsePortalStreamPayload(String payload) {
++  final streams = <PortalStreamInfo>[];
++  for (final line in const LineSplitter().convert(payload)) {
++    final fields = line.split('\t');
++    if (fields.isEmpty || fields.first != 'stream') continue;
++    if (fields.length < 12) {
++      throw const DesktopControlException('portal-failed', 'Wayland 辅助进程返回了不完整的共享流。');
++    }
++    int number(int index) => int.parse(fields[index]);
++    try {
++      streams.add(
++        PortalStreamInfo(
++          node: number(1),
++          id: utf8.decode(base64.decode(fields[2])),
++          sourceType: number(3),
++          hasPosition: number(4) == 1,
++          positionX: number(5),
++          positionY: number(6),
++          logicalWidth: number(8),
++          logicalHeight: number(9),
++          pixelWidth: number(10),
++          pixelHeight: number(11),
++        ),
++      );
++    } on FormatException {
++      throw const DesktopControlException('portal-failed', 'Wayland 辅助进程返回了无法解析的共享流。');
++    }
++  }
++  for (final stream in streams) {
++    if (stream.logicalWidth <= 0 || stream.logicalHeight <= 0) {
++      throw DesktopControlException('capture-failed', '共享流 ${stream.node} 没有有效的逻辑尺寸，无法建立坐标映射。');
++    }
++  }
++  return streams;
++}
++
++PortalCapture parsePortalCapturePayload(List<String> args) {
++  if (args.length < 3) {
++    throw const DesktopControlException('capture-failed', 'Wayland 辅助进程返回了不完整的截图。');
++  }
++  final width = int.tryParse(args[0]);
++  final height = int.tryParse(args[1]);
++  if (width == null || height == null || width <= 0 || height <= 0) {
++    throw const DesktopControlException('capture-failed', 'Wayland 辅助进程返回的截图尺寸无效。');
++  }
++  final Uint8List png;
++  try {
++    png = base64.decode(args[2]);
++  } on FormatException {
++    throw const DesktopControlException('capture-failed', 'Wayland 辅助进程返回的截图不是有效的 base64。');
++  }
++  if (png.length < 8 || png[0] != 0x89 || png[1] != 0x50 || png[2] != 0x4e || png[3] != 0x47) {
++    throw const DesktopControlException('capture-failed', 'Wayland 辅助进程没有返回有效的 PNG。');
++  }
++  return PortalCapture(png: png, width: width, height: height);
++}
++
++class WaylandPortalProcess implements WaylandPortalBridge {
++  WaylandPortalProcess._();
++
++  late final _HelperConnection _connection;
++  final Map<int, Completer<List<String>>> _pending = {};
++  final List<String> _stderrLines = [];
++  Future<void> _tail = Future<void>.value();
++  int _nextId = 0;
++  bool _closed = false;
++  bool _disposed = false;
++
++  static const _probeTimeout = Duration(seconds: 5);
++  static const _statusTimeout = Duration(seconds: 10);
++  static const _authorizeTimeout = Duration(seconds: 195);
++  static const _captureTimeout = Duration(seconds: 30);
++  static const _inputTimeout = Duration(seconds: 15);
++
++  static Future<WaylandPortalProcess> start({required String executable}) async {
++    final file = File(executable);
++    if (!await file.exists()) {
++      throw DesktopControlException('wayland-unavailable', '未找到 Wayland 桌面控制辅助进程：$executable');
++    }
++    final Process process;
++    try {
++      process = await Process.start(executable, const <String>[], runInShell: false);
++    } on Object catch (error) {
++      throw DesktopControlException('wayland-unavailable', '无法启动 Wayland 桌面控制辅助进程：$error');
++    }
++    final bridge = WaylandPortalProcess._();
++    bridge._connection = _HelperConnection(
++      process,
++      onLine: bridge._onLine,
++      onStderr: bridge._onStderrLine,
++      onExit: bridge._onExit,
++    );
++    try {
++      await bridge._request('PING', const [], timeout: _probeTimeout);
++    } on Object catch (error) {
++      await bridge._connection.close(force: true);
++      throw DesktopControlException('wayland-unavailable', 'Wayland 桌面控制辅助进程没有响应：$error');
++    }
++    return bridge;
++  }
++
++  @override
++  Future<PortalStatus> status() async {
++    _ensureOpen();
++    final args = await _request('STATUS', const [], timeout: _statusTimeout);
++    if (args.isEmpty) {
++      throw const DesktopControlException('backend-error', 'Wayland 辅助进程没有返回状态。');
++    }
++    return parsePortalStatusPayload(_decodeText(args.first));
++  }
++
++  @override
++  Future<List<PortalStreamInfo>> authorize() async {
++    _ensureOpen();
++    final args = await _request('AUTHORIZE', const [], timeout: _authorizeTimeout);
++    if (args.isEmpty) {
++      throw const DesktopControlException('portal-failed', 'Wayland 辅助进程没有返回共享流。');
++    }
++    return parsePortalStreamPayload(_decodeText(args.first));
++  }
++
++  @override
++  Future<PortalCapture> capture(int node) async {
++    _ensureOpen();
++    final args = await _request('CAPTURE', [node.toString()], timeout: _captureTimeout);
++    return parsePortalCapturePayload(args);
++  }
++
++  @override
++  Future<void> pointer(int node, double x, double y) async {
++    _ensureOpen();
++    await _request('POINTER', [node.toString(), x.toString(), y.toString()], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> click(int node, double x, double y, {required int button, required int count}) async {
++    _ensureOpen();
++    await _request('CLICK', [
++      node.toString(),
++      x.toString(),
++      y.toString(),
++      button.toString(),
++      count.toString(),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> hold(int node, double x, double y, {required int button, required int durationMs}) async {
++    _ensureOpen();
++    await _request('HOLD', [
++      node.toString(),
++      x.toString(),
++      y.toString(),
++      button.toString(),
++      durationMs.toString(),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> scroll(int node, double x, double y, int axis, int steps) async {
++    _ensureOpen();
++    await _request('SCROLL', [
++      node.toString(),
++      x.toString(),
++      y.toString(),
++      axis.toString(),
++      steps.toString(),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> drag(int node, double fromX, double fromY, double toX, double toY, int durationMs) async {
++    _ensureOpen();
++    await _request('DRAG', [
++      node.toString(),
++      fromX.toString(),
++      fromY.toString(),
++      toX.toString(),
++      toY.toString(),
++      durationMs.toString(),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> key(int keysym, List<int> modifiers) async {
++    _ensureOpen();
++    await _request('KEY', [
++      keysym.toString(),
++      modifiers.length.toString(),
++      ...modifiers.map((value) => value.toString()),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> typeText(String text) async {
++    _ensureOpen();
++    if (text.isEmpty) return;
++    await _request('TYPE', [base64.encode(utf8.encode(text))], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> dispose() async {
++    if (_disposed) return;
++    _disposed = true;
++    try {
++      await _request('QUIT', const [], timeout: const Duration(seconds: 3));
++    } on Object {
++      // The helper may already have exited; killing it below is enough.
++    }
++    _closed = true;
++    await _connection.close(force: false);
++  }
++
++  Future<List<String>> _request(String method, List<String> args, {required Duration timeout}) {
++    final result = Completer<List<String>>();
++    _tail = _tail.then((_) async {
++      if (_closed) {
++        if (!result.isCompleted) {
++          result.completeError(const DesktopControlException('unsupported', 'Wayland 桌面控制已关闭。'));
++        }
++        return;
++      }
++      final id = ++_nextId;
++      final response = Completer<List<String>>();
++      _pending[id] = response;
++      Timer? timer;
++      try {
++        await _connection.sendLine([id.toString(), method, ...args].join('\t'));
++        timer = Timer(timeout, () {
++          if (response.isCompleted) return;
++          _pending.remove(id);
++          response.completeError(DesktopControlException('backend-error', 'Wayland 辅助进程等待 $method 超时。'));
++        });
++        final parts = await response.future;
++        timer.cancel();
++        if (!result.isCompleted) result.complete(parts);
++      } on DesktopControlException catch (error) {
++        timer?.cancel();
++        _pending.remove(id);
++        if (!result.isCompleted) result.completeError(error);
++        if (error.code == 'backend-error') {
++          _closed = true;
++          await _connection.close(force: true);
++        }
++      } on Object catch (error) {
++        timer?.cancel();
++        _pending.remove(id);
++        if (!result.isCompleted) {
++          result.completeError(DesktopControlException('backend-error', '与 Wayland 辅助进程通信失败：$error'));
++        }
++        _closed = true;
++        await _connection.close(force: true);
++      }
++    });
++    return result.future;
++  }
++
++  void _onLine(String line) {
++    if (line.isEmpty) return;
++    final parts = line.split('\t');
++    final id = int.tryParse(parts.first);
++    if (id == null) return;
++    final response = _pending.remove(id);
++    if (response == null || response.isCompleted) return;
++    if (parts.length < 2) {
++      response.completeError(const DesktopControlException('backend-error', 'Wayland 辅助进程返回了空响应。'));
++      return;
++    }
++    final status = parts[1];
++    if (status == 'OK') {
++      response.complete(parts.sublist(2));
++      return;
++    }
++    if (status == 'ERR' && parts.length >= 4) {
++      var message = 'Wayland 桌面操作失败。';
++      try {
++        message = _decodeText(parts[3]);
++      } on Object {
++        // Keep the fallback message when the helper sent invalid base64.
++      }
++      response.completeError(DesktopControlException(parts[2], message));
++      return;
++    }
++    response.completeError(DesktopControlException('backend-error', 'Wayland 辅助进程返回了无法识别的响应：$status'));
++  }
++
++  void _onStderrLine(String line) {
++    final trimmed = line.trim();
++    if (trimmed.isEmpty) return;
++    _stderrLines.add(trimmed);
++    if (_stderrLines.length > 8) _stderrLines.removeAt(0);
++  }
++
++  void _onExit(int code) {
++    _closed = true;
++    final suffix = _stderrLines.isEmpty ? '' : '：${_stderrLines.last}';
++    final error = DesktopControlException(
++      code == 0 ? 'unsupported' : 'wayland-unavailable',
++      'Wayland 桌面控制辅助进程已退出（$code$suffix）。',
++    );
++    for (final pending in _pending.values) {
++      if (!pending.isCompleted) pending.completeError(error);
++    }
++    _pending.clear();
++  }
++
++  String _decodeText(String encoded) => utf8.decode(base64.decode(encoded));
++
++  void _ensureOpen() {
++    if (_disposed || _closed) {
++      throw const DesktopControlException('unsupported', 'Wayland 桌面控制已关闭。');
++    }
++  }
++}
++
++class _HelperConnection {
++  _HelperConnection(
++    this.process, {
++    required void Function(String line) onLine,
++    required void Function(String line) onStderr,
++    required void Function(int code) onExit,
++  }) {
++    _stdoutSubscription = process.stdout
++        .transform(utf8.decoder)
++        .transform(const LineSplitter())
++        .listen(onLine, onError: (_) => onStderr('Wayland 辅助进程输出流错误。'));
++    _stderrSubscription = process.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen(onStderr);
++    process.exitCode.then((code) => onExit(code), onError: (_) => onExit(-1));
++  }
++
++  final Process process;
++  late final StreamSubscription<String> _stdoutSubscription;
++  late final StreamSubscription<String> _stderrSubscription;
++
++  Future<void> sendLine(String line) async {
++    process.stdin.writeln(line);
++    await process.stdin.flush();
++  }
++
++  Future<void> close({required bool force}) async {
++    if (force) {
++      process.kill(ProcessSignal.sigkill);
++    } else {
++      try {
++        await process.stdin.close();
++      } on Object {
++        // Ignore a broken pipe while shutting down.
++      }
++    }
++    try {
++      await process.exitCode.timeout(const Duration(seconds: 2));
++    } on Object {
++      process.kill(ProcessSignal.sigkill);
++    }
++    await _stdoutSubscription.cancel();
++    await _stderrSubscription.cancel();
++  }
++}
+diff --git a/app/linux/CMakeLists.txt b/app/linux/CMakeLists.txt
+index 309315cb2c541bf5fc9bb1638fb85f46ba3be3ed..73c752382d2fdc561314312019574509e810b8a7 100644
+--- a/app/linux/CMakeLists.txt
++++ b/app/linux/CMakeLists.txt
+@@ -54,9 +54,27 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
+ find_package(PkgConfig REQUIRED)
+ pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
+ 
++# The Wayland desktop backend runs a small helper that owns the
++# xdg-desktop-portal session and reads PipeWire frames through GStreamer.
++# Keep the helper optional at configure time: X11-only builds can still succeed,
++# and a pure Wayland session reports the missing helper instead of failing at
++# startup. Official AppImage builds require the dependencies (see build-desktop-linux.sh).
++pkg_check_modules(PORTAL_GIO IMPORTED_TARGET gio-2.0)
++pkg_check_modules(PORTAL_GST IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0)
++if(PORTAL_GIO_FOUND AND PORTAL_GST_FOUND)
++  enable_language(C)
++  add_executable(desktop_portal_helper desktop_portal_helper.c)
++  target_link_libraries(desktop_portal_helper PRIVATE PkgConfig::PORTAL_GIO PkgConfig::PORTAL_GST)
++  target_compile_options(desktop_portal_helper PRIVATE -Wall -Wextra)
++endif()
++
+ # Application build; see runner/CMakeLists.txt.
+ add_subdirectory("runner")
+ 
++if(TARGET desktop_portal_helper)
++  add_dependencies(${BINARY_NAME} desktop_portal_helper)
++endif()
++
+ # Run the Flutter tool portions of the build. This must not be removed.
+ add_dependencies(${BINARY_NAME} flutter_assemble)
+ 
+@@ -93,6 +111,11 @@ set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
+ install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
+   COMPONENT Runtime)
+ 
++if(TARGET desktop_portal_helper)
++  install(TARGETS desktop_portal_helper RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
++    COMPONENT Runtime)
++endif()
++
+ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
+   COMPONENT Runtime)
+ 
+diff --git a/app/linux/desktop_portal_helper.c b/app/linux/desktop_portal_helper.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..6829e9eefeb6098c6ba43b3ba1ef2d3a226e1d6a
+--- /dev/null
++++ b/app/linux/desktop_portal_helper.c
+@@ -0,0 +1,1453 @@
++/*
++ * Desktop portal helper for the Wayland desktop-control backend.
++ *
++ * The Flutter process talks to this executable over stdin/stdout with a
++ * line-oriented, tab-separated protocol. Keeping the portal session and the
++ * PipeWire/GStreamer capture in a separate process means:
++ *   - the app does not need libportal/libpipewire development headers, and
++ *   - the blocking consent dialog and frame capture never block the UI isolate.
++ *
++ * The helper owns the RemoteDesktop session for its whole lifetime. Input and
++ * capture calls are always explicit; the portal dialog is only opened by an
++ * AUTHORIZE request. Re-authorization is possible after a cancelled, failed or
++ * closed session.
++ */
++
++#include <errno.h>
++#include <gio/gio.h>
++#include <gio/gunixfdlist.h>
++#include <gst/app/gstappsink.h>
++#include <gst/gst.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#define PORTAL_BUS_NAME "org.freedesktop.portal.Desktop"
++#define PORTAL_OBJECT_PATH "/org/freedesktop/portal/desktop"
++#ifndef DESKTOP_PORTAL_TIMEOUT_SECONDS
++#define DESKTOP_PORTAL_TIMEOUT_SECONDS 180
++#endif
++#define REQUEST_TIMEOUT_SECONDS DESKTOP_PORTAL_TIMEOUT_SECONDS
++#define CAPTURE_TIMEOUT_NS (8 * GST_SECOND)
++#define INPUT_CALL_TIMEOUT_MS 3000
++
++#define DEVICE_KEYBOARD 1u
++#define DEVICE_POINTER 2u
++#define DEVICE_TYPES (DEVICE_KEYBOARD | DEVICE_POINTER)
++
++#define SOURCE_MONITOR 1u
++#define SOURCE_WINDOW 2u
++#define SOURCE_TYPES (SOURCE_MONITOR | SOURCE_WINDOW)
++
++#define CURSOR_HIDDEN 1u
++#define CURSOR_EMBEDDED 2u
++#define CURSOR_METADATA 4u
++
++#define BTN_LEFT 0x110
++#define BTN_RIGHT 0x111
++#define BTN_MIDDLE 0x112
++#define BTN_SIDE 0x113
++
++typedef struct {
++  char *code;
++  char *message;
++} PortalError;
++
++typedef struct {
++  guint node;
++  char *id;
++  guint source_type;
++  gboolean has_position;
++  gint position_x;
++  gint position_y;
++  gboolean has_size;
++  gint logical_width;
++  gint logical_height;
++  gint pixel_width;
++  gint pixel_height;
++} PortalStream;
++
++typedef struct {
++  GDBusConnection *bus;
++  GMainContext *context;
++  char *sender;
++  char *sender_component;
++  guint token_counter;
++  char *session_path;
++  guint closed_subscription;
++  gboolean active;
++  guint devices;
++  PortalStream *streams;
++  guint stream_count;
++  char *note;
++
++  gboolean portal_available;
++  char *portal_note;
++  gboolean gst_ready;
++  char *gst_note;
++} Portal;
++
++typedef struct {
++  GMainLoop *loop;
++  gboolean done;
++  gboolean timed_out;
++  guint response;
++  GVariant *results;
++} ResponseWait;
++
++static void portal_error_set(PortalError *error, const char *code, const char *format, ...) G_GNUC_PRINTF(3, 4);
++
++static void portal_error_set(PortalError *error, const char *code, const char *format, ...) {
++  if (error == NULL || error->code != NULL) return;
++  error->code = g_strdup(code);
++  va_list args;
++  va_start(args, format);
++  error->message = g_strdup_vprintf(format, args);
++  va_end(args);
++}
++
++static void portal_error_clear(PortalError *error) {
++  if (error == NULL) return;
++  g_clear_pointer(&error->code, g_free);
++  g_clear_pointer(&error->message, g_free);
++}
++
++static void fail_dbus(PortalError *error, GError *dbus_error, const char *context) {
++  if (error == NULL || error->code != NULL) return;
++  const char *code = "portal-error";
++  if (dbus_error != NULL) {
++    if (g_error_matches(dbus_error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
++        g_error_matches(dbus_error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER) ||
++        g_error_matches(dbus_error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD) ||
++        g_error_matches(dbus_error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_INTERFACE) ||
++        g_error_matches(dbus_error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT)) {
++      code = "portal-unavailable";
++    } else if (g_error_matches(dbus_error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED)) {
++      code = "permission-required";
++    } else if (g_error_matches(dbus_error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT) ||
++               g_error_matches(dbus_error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY)) {
++      code = "portal-timeout";
++    }
++  }
++  error->code = g_strdup(code);
++  if (dbus_error != NULL) {
++    g_dbus_error_strip_remote_error(dbus_error);
++    error->message = g_strdup_printf("%s：%s", context, dbus_error->message);
++  } else {
++    error->message = g_strdup(context);
++  }
++}
++
++static gboolean response_ok(PortalError *error, guint response);
++
++static GVariant *empty_options(void) {
++  GVariantBuilder builder;
++  g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
++  return g_variant_builder_end(&builder);
++}
++
++static GVariant *request_options(const char *handle_token) {
++  GVariantBuilder builder;
++  g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
++  g_variant_builder_add(&builder, "{sv}", "handle_token", g_variant_new_string(handle_token));
++  return g_variant_builder_end(&builder);
++}
++
++static char *make_token(Portal *portal) {
++  portal->token_counter++;
++  return g_strdup_printf("dsh_go_%u_%u", (unsigned)getpid(), portal->token_counter);
++}
++
++static char *portal_path_for(Portal *portal, const char *kind, const char *token) {
++  return g_strdup_printf("/org/freedesktop/portal/desktop/%s/%s/%s", kind, portal->sender_component, token);
++}
++
++static void clear_streams(Portal *portal) {
++  if (portal->streams != NULL) {
++    for (guint i = 0; i < portal->stream_count; i++) {
++      g_free(portal->streams[i].id);
++    }
++    g_clear_pointer(&portal->streams, g_free);
++  }
++  portal->stream_count = 0;
++}
++
++static PortalStream *find_stream(Portal *portal, guint node) {
++  for (guint i = 0; i < portal->stream_count; i++) {
++    if (portal->streams[i].node == node) return &portal->streams[i];
++  }
++  return NULL;
++}
++
++static void drain_portal_events(Portal *portal) {
++  if (portal->context == NULL) return;
++  while (g_main_context_iteration(portal->context, FALSE)) {
++  }
++}
++
++static void session_closed_cb(GDBusConnection *connection, const gchar *sender, const gchar *object_path,
++                              const gchar *interface_name, const gchar *signal_name, GVariant *parameters,
++                              gpointer user_data) {
++  (void)connection;
++  (void)sender;
++  (void)object_path;
++  (void)interface_name;
++  (void)signal_name;
++  (void)parameters;
++  Portal *portal = user_data;
++  portal->active = FALSE;
++  portal->devices = 0;
++  clear_streams(portal);
++  g_free(portal->note);
++  portal->note = g_strdup("桌面 portal 会话已被系统关闭；请重新请求授权。");
++}
++
++static void portal_close_session(Portal *portal) {
++  if (portal->session_path == NULL) {
++    portal->active = FALSE;
++    portal->devices = 0;
++    clear_streams(portal);
++    return;
++  }
++
++  if (portal->bus != NULL) {
++    GError *error = NULL;
++    GVariant *reply = g_dbus_connection_call_sync(
++        portal->bus, PORTAL_BUS_NAME, portal->session_path, "org.freedesktop.portal.Session", "Close",
++        NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &error);
++    if (reply != NULL) g_variant_unref(reply);
++    if (error != NULL) g_error_free(error);
++  }
++  if (portal->closed_subscription != 0) {
++    g_dbus_connection_signal_unsubscribe(portal->bus, portal->closed_subscription);
++    portal->closed_subscription = 0;
++  }
++  g_clear_pointer(&portal->session_path, g_free);
++  portal->active = FALSE;
++  portal->devices = 0;
++  clear_streams(portal);
++}
++
++static gboolean timeout_cb(gpointer user_data) {
++  ResponseWait *wait = user_data;
++  if (!wait->done) {
++    wait->timed_out = TRUE;
++    g_main_loop_quit(wait->loop);
++  }
++  return G_SOURCE_REMOVE;
++}
++
++static void response_cb(GDBusConnection *connection, const gchar *sender, const gchar *object_path,
++                        const gchar *interface_name, const gchar *signal_name, GVariant *parameters,
++                        gpointer user_data) {
++  (void)connection;
++  (void)sender;
++  (void)object_path;
++  (void)interface_name;
++  (void)signal_name;
++  ResponseWait *wait = user_data;
++  if (wait->done) return;
++  guint response = 2;
++  GVariant *results = NULL;
++  g_variant_get(parameters, "(u@a{sv})", &response, &results);
++  wait->response = response;
++  wait->results = results;
++  wait->done = TRUE;
++  g_main_loop_quit(wait->loop);
++}
++
++/*
++ * Calls a portal method that returns a Request object and waits for the
++ * Request::Response signal. The caller is responsible for unref'ing the
++ * returned results dict (or NULL when it was not supplied).
++ */
++static GVariant *portal_request(Portal *portal, const char *interface_name, const char *method,
++                                GVariant *parameters, const char *handle_token, gint timeout_seconds,
++                                PortalError *error) {
++  if (portal->bus == NULL) {
++    portal_error_set(error, "portal-unavailable", "没有可用的桌面 portal D-Bus 会话总线。");
++    return NULL;
++  }
++
++  char *predicted_path = portal_path_for(portal, "request", handle_token);
++  GMainLoop *loop = g_main_loop_new(portal->context, FALSE);
++  ResponseWait wait = {.loop = loop};
++
++  guint predicted_sub = g_dbus_connection_signal_subscribe(
++      portal->bus, PORTAL_BUS_NAME, "org.freedesktop.portal.Request", "Response", predicted_path, NULL,
++      G_DBUS_SIGNAL_FLAGS_NONE, response_cb, &wait, NULL);
++
++  GError *dbus_error = NULL;
++  GVariant *reply = g_dbus_connection_call_sync(
++      portal->bus, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, interface_name, method, parameters,
++      G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 10000, NULL, &dbus_error);
++  if (reply == NULL) {
++    fail_dbus(error, dbus_error, "无法调用桌面 portal");
++    g_clear_error(&dbus_error);
++    g_dbus_connection_signal_unsubscribe(portal->bus, predicted_sub);
++    g_main_loop_unref(loop);
++    g_free(predicted_path);
++    return NULL;
++  }
++
++  char *returned_path = NULL;
++  g_variant_get(reply, "(o)", &returned_path);
++  g_variant_unref(reply);
++
++  guint returned_sub = 0;
++  if (g_strcmp0(returned_path, predicted_path) != 0) {
++    returned_sub = g_dbus_connection_signal_subscribe(
++        portal->bus, PORTAL_BUS_NAME, "org.freedesktop.portal.Request", "Response", returned_path, NULL,
++        G_DBUS_SIGNAL_FLAGS_NONE, response_cb, &wait, NULL);
++  }
++
++  GSource *timeout = g_timeout_source_new_seconds(timeout_seconds);
++  g_source_set_callback(timeout, timeout_cb, &wait, NULL);
++  g_source_attach(timeout, portal->context);
++
++  if (!wait.done) g_main_loop_run(loop);
++  if (!wait.timed_out) g_source_destroy(timeout);
++  g_source_unref(timeout);
++
++  if (wait.timed_out) {
++    GVariant *close_reply = g_dbus_connection_call_sync(
++        portal->bus, PORTAL_BUS_NAME, returned_path, "org.freedesktop.portal.Request", "Close", NULL, NULL,
++        G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
++    if (close_reply != NULL) g_variant_unref(close_reply);
++    g_dbus_connection_signal_unsubscribe(portal->bus, predicted_sub);
++    if (returned_sub != 0) g_dbus_connection_signal_unsubscribe(portal->bus, returned_sub);
++    portal_error_set(error, "portal-timeout",
++                     "等待用户授权超时；已关闭 portal 请求，可重新调用 permissions(request:true)。");
++  } else {
++    g_dbus_connection_signal_unsubscribe(portal->bus, predicted_sub);
++    if (returned_sub != 0) g_dbus_connection_signal_unsubscribe(portal->bus, returned_sub);
++  }
++
++  GVariant *results = NULL;
++  if (!wait.timed_out) {
++    if (wait.response == 0) {
++      results = wait.results;
++    } else {
++      response_ok(error, wait.response);
++      g_clear_pointer(&wait.results, g_variant_unref);
++    }
++  } else {
++    g_clear_pointer(&wait.results, g_variant_unref);
++  }
++
++  g_main_loop_unref(loop);
++  g_free(predicted_path);
++  g_free(returned_path);
++  return results;
++}
++
++static gboolean response_ok(PortalError *error, guint response) {
++  if (response == 0) return TRUE;
++  if (response == 1) {
++    portal_error_set(error, "portal-cancelled", "用户取消了桌面 portal 授权。");
++  } else {
++    portal_error_set(error, "portal-failed", "桌面 portal 未能完成授权（响应码 %u）。", response);
++  }
++  return FALSE;
++}
++
++static gboolean get_u32_property(Portal *portal, const char *interface_name, const char *property,
++                                 guint *out_value, GError **error) {
++  GVariant *value = NULL;
++  GVariant *reply_variant = g_dbus_connection_call_sync(
++      portal->bus, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, "org.freedesktop.DBus.Properties", "Get",
++      g_variant_new("(ss)", interface_name, property), G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE,
++      5000, NULL, error);
++  if (reply_variant == NULL) return FALSE;
++  g_variant_get(reply_variant, "(v)", &value);
++  gboolean ok = FALSE;
++  if (g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
++    *out_value = g_variant_get_uint32(value);
++    ok = TRUE;
++  } else if (g_variant_is_of_type(value, G_VARIANT_TYPE_INT32)) {
++    gint32 signed_value = g_variant_get_int32(value);
++    *out_value = signed_value < 0 ? 0u : (guint)signed_value;
++    ok = TRUE;
++  }
++  if (!ok) {
++    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "portal 属性 %s 的类型不是整数", property);
++  }
++  g_variant_unref(value);
++  g_variant_unref(reply_variant);
++  return ok;
++}
++
++static gboolean is_portal_usable(Portal *portal) {
++  return portal->portal_available && portal->gst_ready;
++}
++
++static void portal_initialize(Portal *portal) {
++  portal->context = g_main_context_new();
++  g_main_context_push_thread_default(portal->context);
++
++  GError *error = NULL;
++  portal->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
++  if (portal->bus == NULL) {
++    portal->portal_available = FALSE;
++    portal->portal_note = g_strdup_printf("无法连接会话 D-Bus：%s", error ? error->message : "未知错误");
++    g_clear_error(&error);
++  } else {
++    const char *unique = g_dbus_connection_get_unique_name(portal->bus);
++    portal->sender = g_strdup(unique);
++    portal->sender_component = g_strdup(unique);
++    if (portal->sender_component[0] == ':') {
++      memmove(portal->sender_component, portal->sender_component + 1, strlen(portal->sender_component));
++    }
++    for (char *cursor = portal->sender_component; *cursor != '\0'; cursor++) {
++      if (*cursor == '.') *cursor = '_';
++    }
++
++    guint devices = 0;
++    guint source_types = 0;
++    guint cursor_modes = 0;
++    GError *property_error = NULL;
++    if (!get_u32_property(portal, "org.freedesktop.portal.RemoteDesktop", "AvailableDeviceTypes", &devices,
++                          &property_error) ||
++        !get_u32_property(portal, "org.freedesktop.portal.ScreenCast", "AvailableSourceTypes",
++                          &source_types, &property_error) ||
++        !get_u32_property(portal, "org.freedesktop.portal.ScreenCast", "AvailableCursorModes", &cursor_modes,
++                          &property_error)) {
++      portal->portal_available = FALSE;
++      portal->portal_note =
++          g_strdup_printf("桌面 portal 不支持屏幕/remote desktop 接口：%s",
++                          property_error ? property_error->message : "未知错误");
++      g_clear_error(&property_error);
++    } else if ((devices & DEVICE_TYPES) != DEVICE_TYPES) {
++      portal->portal_available = FALSE;
++      portal->portal_note = g_strdup("桌面 portal 未同时提供键盘和指针控制能力。");
++    } else if ((source_types & SOURCE_TYPES) == 0) {
++      portal->portal_available = FALSE;
++      portal->portal_note = g_strdup("桌面 portal 未提供屏幕录制能力。");
++    } else {
++      portal->portal_available = TRUE;
++      /* Prefer both monitors and windows when the portal advertises both. */
++      portal->devices = DEVICE_TYPES;
++      portal->streams = NULL;
++      portal->stream_count = 0;
++      /* Store source and cursor availability for AUTHORIZE. */
++      portal->token_counter = 0;
++    }
++  }
++
++  GError *gst_error = NULL;
++  if (!gst_init_check(NULL, NULL, &gst_error)) {
++    portal->gst_ready = FALSE;
++    portal->gst_note = g_strdup_printf("无法初始化 GStreamer：%s", gst_error ? gst_error->message : "未知错误");
++  } else {
++    const char *needed[] = {"pipewiresrc", "videoconvert", "pngenc", "appsink"};
++    GString *missing = g_string_new(NULL);
++    for (guint i = 0; i < G_N_ELEMENTS(needed); i++) {
++      GstElementFactory *factory = gst_element_factory_find(needed[i]);
++      if (factory == NULL) {
++        if (missing->len > 0) g_string_append(missing, "、");
++        g_string_append(missing, needed[i]);
++      } else {
++        gst_object_unref(factory);
++      }
++    }
++    if (missing->len > 0) {
++      portal->gst_ready = FALSE;
++      portal->gst_note = g_strdup_printf("GStreamer 缺少插件：%s（需要 pipewiresrc、videoconvert、pngenc、appsink）。",
++                                         missing->str);
++    } else {
++      portal->gst_ready = TRUE;
++    }
++    g_string_free(missing, TRUE);
++  }
++  g_clear_error(&gst_error);
++}
++
++static void portal_destroy(Portal *portal) {
++  if (portal == NULL) return;
++  portal_close_session(portal);
++  g_clear_pointer(&portal->sender, g_free);
++  g_clear_pointer(&portal->sender_component, g_free);
++  g_clear_pointer(&portal->note, g_free);
++  g_clear_pointer(&portal->portal_note, g_free);
++  g_clear_pointer(&portal->gst_note, g_free);
++  g_clear_object(&portal->bus);
++  if (portal->context != NULL) {
++    g_main_context_pop_thread_default(portal->context);
++    g_main_context_unref(portal->context);
++  }
++  g_free(portal);
++}
++
++static gboolean ensure_portal_ready(Portal *portal, PortalError *error) {
++  if (!portal->portal_available) {
++    portal_error_set(error, "portal-unavailable", "%s",
++                     portal->portal_note ? portal->portal_note : "桌面 portal 不可用。");
++    return FALSE;
++  }
++  if (!portal->gst_ready) {
++    portal_error_set(error, "unsupported", "%s",
++                     portal->gst_note ? portal->gst_note : "GStreamer 不可用。");
++    return FALSE;
++  }
++  return TRUE;
++}
++
++static GVariant *build_authorize_parameters(const char *session_token, const char *handle_token) {
++  /* CreateSession options: handle_token + session_handle_token. */
++  GVariantBuilder options;
++  g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
++  g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(handle_token));
++  g_variant_builder_add(&options, "{sv}", "session_handle_token", g_variant_new_string(session_token));
++  return g_variant_new("(@a{sv})", g_variant_builder_end(&options));
++}
++
++static gboolean portal_authorize(Portal *portal, PortalError *error) {
++  if (!ensure_portal_ready(portal, error)) return FALSE;
++  drain_portal_events(portal);
++  if (portal->active) {
++    return TRUE;
++  }
++  portal_close_session(portal);
++
++  guint source_types = SOURCE_TYPES;
++  guint cursor_modes = CURSOR_HIDDEN;
++  GError *property_error = NULL;
++  guint advertised_sources = 0;
++  guint advertised_cursors = 0;
++  if (get_u32_property(portal, "org.freedesktop.portal.ScreenCast", "AvailableSourceTypes",
++                       &advertised_sources, &property_error)) {
++    source_types = advertised_sources & SOURCE_TYPES;
++  }
++  g_clear_error(&property_error);
++  if (get_u32_property(portal, "org.freedesktop.portal.ScreenCast", "AvailableCursorModes",
++                       &advertised_cursors, &property_error)) {
++    if ((advertised_cursors & CURSOR_EMBEDDED) != 0) {
++      cursor_modes = CURSOR_EMBEDDED;
++    } else if ((advertised_cursors & CURSOR_HIDDEN) != 0) {
++      cursor_modes = CURSOR_HIDDEN;
++    } else if ((advertised_cursors & CURSOR_METADATA) != 0) {
++      /* We do not use cursor metadata, but it is safer than requesting a mode
++       * the portal did not advertise. The cursor is then simply not in frames. */
++      cursor_modes = CURSOR_METADATA;
++    } else {
++      cursor_modes = CURSOR_HIDDEN;
++    }
++  }
++  g_clear_error(&property_error);
++  if (source_types == 0) source_types = SOURCE_TYPES;
++
++  char *session_token = make_token(portal);
++  char *create_token = make_token(portal);
++  GVariant *results = portal_request(
++      portal, "org.freedesktop.portal.RemoteDesktop", "CreateSession",
++      build_authorize_parameters(session_token, create_token), create_token, REQUEST_TIMEOUT_SECONDS, error);
++  g_free(session_token);
++  g_free(create_token);
++  if (results == NULL) {
++    if (error->code == NULL) {
++      portal_error_set(error, "portal-failed", "portal 没有返回 CreateSession 结果。");
++    }
++    return FALSE;
++  }
++
++  char *returned_session = NULL;
++  g_variant_lookup(results, "session_handle", "&s", &returned_session);
++  if (returned_session == NULL || returned_session[0] == '\0') {
++    portal_error_set(error, "portal-failed", "portal 没有返回 session_handle。");
++    g_variant_unref(results);
++    return FALSE;
++  }
++  portal->session_path = g_strdup(returned_session);
++  g_variant_unref(results);
++
++  portal->closed_subscription = g_dbus_connection_signal_subscribe(
++      portal->bus, PORTAL_BUS_NAME, "org.freedesktop.portal.Session", "Closed", portal->session_path, NULL,
++      G_DBUS_SIGNAL_FLAGS_NONE, session_closed_cb, portal, NULL);
++
++  char *token = make_token(portal);
++  GVariantBuilder device_options;
++  g_variant_builder_init(&device_options, G_VARIANT_TYPE_VARDICT);
++  g_variant_builder_add(&device_options, "{sv}", "handle_token", g_variant_new_string(token));
++  /* SelectDevices uses "types" (a bitmask of device types). "devices" is the
++   * key in the Start response, not in this request. KDE reads "types" and
++   * otherwise rejects the request with "There are no devices to remotely
++   * control", without showing a dialog. */
++  g_variant_builder_add(&device_options, "{sv}", "types", g_variant_new_uint32(DEVICE_TYPES));
++  results = portal_request(portal, "org.freedesktop.portal.RemoteDesktop", "SelectDevices",
++                           g_variant_new("(o@a{sv})", portal->session_path,
++                                         g_variant_builder_end(&device_options)),
++                           token, REQUEST_TIMEOUT_SECONDS, error);
++  g_free(token);
++  if (results == NULL) {
++    if (error->code == NULL) portal_error_set(error, "portal-failed", "portal 没有返回 SelectDevices 结果。");
++    portal_close_session(portal);
++    return FALSE;
++  }
++  g_variant_unref(results);
++
++  token = make_token(portal);
++  GVariantBuilder source_options;
++  g_variant_builder_init(&source_options, G_VARIANT_TYPE_VARDICT);
++  g_variant_builder_add(&source_options, "{sv}", "handle_token", g_variant_new_string(token));
++  g_variant_builder_add(&source_options, "{sv}", "types", g_variant_new_uint32(source_types));
++  g_variant_builder_add(&source_options, "{sv}", "multiple", g_variant_new_boolean(TRUE));
++  g_variant_builder_add(&source_options, "{sv}", "cursor_mode", g_variant_new_uint32(cursor_modes));
++  results = portal_request(portal, "org.freedesktop.portal.ScreenCast", "SelectSources",
++                           g_variant_new("(o@a{sv})", portal->session_path,
++                                         g_variant_builder_end(&source_options)),
++                           token, REQUEST_TIMEOUT_SECONDS, error);
++  g_free(token);
++  if (results == NULL) {
++    if (error->code == NULL) portal_error_set(error, "portal-failed", "portal 没有返回 SelectSources 结果。");
++    portal_close_session(portal);
++    return FALSE;
++  }
++  g_variant_unref(results);
++
++  token = make_token(portal);
++  results = portal_request(portal, "org.freedesktop.portal.RemoteDesktop", "Start",
++                           g_variant_new("(os@a{sv})", portal->session_path, "",
++                                         request_options(token)),
++                           token, REQUEST_TIMEOUT_SECONDS, error);
++  g_free(token);
++  if (results == NULL) {
++    if (error->code == NULL) portal_error_set(error, "portal-failed", "portal 没有返回 Start 结果。");
++    portal_close_session(portal);
++    return FALSE;
++  }
++
++  guint devices = 0;
++  GVariant *streams = g_variant_lookup_value(results, "streams", G_VARIANT_TYPE("a(ua{sv})"));
++  gboolean has_devices = g_variant_lookup(results, "devices", "u", &devices);
++  if (streams == NULL) {
++    portal_error_set(error, "portal-failed", "portal 的 Start 结果缺少屏幕/窗口流。");
++    portal_close_session(portal);
++    g_variant_unref(results);
++    return FALSE;
++  }
++  guint n_streams = g_variant_n_children(streams);
++  if (n_streams == 0) {
++    portal_error_set(error, "portal-failed", "没有选择要共享的屏幕或窗口。");
++    portal_close_session(portal);
++    g_variant_unref(streams);
++    g_variant_unref(results);
++    return FALSE;
++  }
++  if (!(has_devices && (devices & DEVICE_TYPES) == DEVICE_TYPES)) {
++    portal_error_set(error, "portal-failed", "授权结果未同时包含键盘和指针控制。");
++    portal_close_session(portal);
++    g_variant_unref(streams);
++    g_variant_unref(results);
++    return FALSE;
++  }
++
++  portal->streams = g_new0(PortalStream, n_streams);
++  portal->stream_count = 0;
++  GVariantIter iterator;
++  g_variant_iter_init(&iterator, streams);
++  guint node = 0;
++  GVariant *properties = NULL;
++  while (g_variant_iter_next(&iterator, "(u@a{sv})", &node, &properties)) {
++    PortalStream stream = {.node = node, .source_type = SOURCE_MONITOR};
++    GVariant *value = g_variant_lookup_value(properties, "id", G_VARIANT_TYPE_STRING);
++    if (value != NULL) {
++      stream.id = g_variant_dup_string(value, NULL);
++      g_variant_unref(value);
++    } else {
++      stream.id = g_strdup_printf("s%u", node);
++    }
++    value = g_variant_lookup_value(properties, "source_type", G_VARIANT_TYPE_UINT32);
++    if (value != NULL) {
++      stream.source_type = g_variant_get_uint32(value);
++      g_variant_unref(value);
++    }
++    gint width = 0, height = 0;
++    if (g_variant_lookup(properties, "size", "(ii)", &width, &height) && width > 0 && height > 0) {
++      stream.has_size = TRUE;
++      stream.logical_width = width;
++      stream.logical_height = height;
++    }
++    gint x = 0, y = 0;
++    if (g_variant_lookup(properties, "position", "(ii)", &x, &y)) {
++      stream.has_position = TRUE;
++      stream.position_x = x;
++      stream.position_y = y;
++    }
++    if (stream.source_type == 0) stream.source_type = SOURCE_MONITOR;
++    stream.pixel_width = stream.logical_width;
++    stream.pixel_height = stream.logical_height;
++    portal->streams[portal->stream_count++] = stream;
++    g_variant_unref(properties);
++  }
++  g_variant_unref(streams);
++  g_variant_unref(results);
++
++  portal->devices = devices;
++  portal->active = TRUE;
++  g_free(portal->note);
++  portal->note = g_strdup("已建立桌面 portal 会话。");
++  return TRUE;
++}
++
++static gboolean portal_probe_stream(Portal *portal, PortalStream *stream, PortalError *error);
++
++static GByteArray *portal_capture_png(Portal *portal, guint node, gint *out_width, gint *out_height,
++                                      PortalError *error);
++
++static gboolean portal_probe_stream(Portal *portal, PortalStream *stream, PortalError *error) {
++  gint width = 0, height = 0;
++  GByteArray *png = portal_capture_png(portal, stream->node, &width, &height, error);
++  if (png == NULL) return FALSE;
++  g_byte_array_unref(png);
++  stream->pixel_width = width;
++  stream->pixel_height = height;
++  if (!stream->has_size) {
++    stream->logical_width = width;
++    stream->logical_height = height;
++    stream->has_size = TRUE;
++  }
++  return TRUE;
++}
++
++static GByteArray *portal_capture_png(Portal *portal, guint node, gint *out_width, gint *out_height,
++                                      PortalError *error) {
++  if (!portal->active || portal->session_path == NULL) {
++    portal_error_set(error, "no-session", "桌面 portal 会话尚未授权，请先调用 permissions(request:true)。");
++    return NULL;
++  }
++  PortalStream *stream = find_stream(portal, node);
++  if (stream == NULL) {
++    portal_error_set(error, "bad-argument", "portal 会话中没有 PipeWire 节点 %u。", node);
++    return NULL;
++  }
++  if (!portal->gst_ready) {
++    portal_error_set(error, "unsupported", "%s", portal->gst_note ? portal->gst_note : "GStreamer 不可用。");
++    return NULL;
++  }
++
++  GUnixFDList *fd_list = NULL;
++  GError *dbus_error = NULL;
++  GVariant *reply = g_dbus_connection_call_with_unix_fd_list_sync(
++      portal->bus, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, "org.freedesktop.portal.ScreenCast",
++      "OpenPipeWireRemote", g_variant_new("(o@a{sv})", portal->session_path, empty_options()),
++      G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &fd_list, NULL, &dbus_error);
++  if (reply == NULL) {
++    fail_dbus(error, dbus_error, "无法打开 PipeWire remote");
++    g_clear_error(&dbus_error);
++    if (fd_list != NULL) g_object_unref(fd_list);
++    return NULL;
++  }
++  gint32 fd_index = -1;
++  g_variant_get(reply, "(h)", &fd_index);
++  g_variant_unref(reply);
++  if (fd_list == NULL) {
++    portal_error_set(error, "capture-failed", "portal 没有返回 PipeWire 文件描述符列表。");
++    return NULL;
++  }
++  gint fd = g_unix_fd_list_get(fd_list, fd_index, &dbus_error);
++  g_object_unref(fd_list);
++  if (fd < 0) {
++    fail_dbus(error, dbus_error, "无法取得 PipeWire remote 文件描述符");
++    g_clear_error(&dbus_error);
++    return NULL;
++  }
++
++  char *description = g_strdup_printf(
++      "pipewiresrc fd=%d path=%u num-buffers=1 ! videoconvert ! pngenc ! "
++      "appsink name=dshsink caps=image/png sync=false async=false max-buffers=1 drop=true",
++      fd, node);
++  GError *parse_error = NULL;
++  GstElement *pipeline = gst_parse_launch(description, &parse_error);
++  g_free(description);
++  if (pipeline == NULL) {
++    portal_error_set(error, "capture-failed", "无法创建截图管线：%s",
++                     parse_error ? parse_error->message : "未知错误");
++    g_clear_error(&parse_error);
++    close(fd);
++    return NULL;
++  }
++  GstElement *sink = gst_bin_get_by_name(GST_BIN(pipeline), "dshsink");
++  if (sink == NULL) {
++    portal_error_set(error, "capture-failed", "截图管线缺少 appsink。");
++    gst_object_unref(pipeline);
++    close(fd);
++    return NULL;
++  }
++
++  GstStateChangeReturn state = gst_element_set_state(pipeline, GST_STATE_PLAYING);
++  GstSample *sample = NULL;
++  if (state != GST_STATE_CHANGE_FAILURE) {
++    sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), CAPTURE_TIMEOUT_NS);
++  }
++  if (sample == NULL) {
++    GstBus *bus = gst_element_get_bus(pipeline);
++    GstMessage *message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
++    if (message != NULL && GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
++      GError *stream_error = NULL;
++      gst_message_parse_error(message, &stream_error, NULL);
++      portal_error_set(error, "capture-failed", "读取屏幕流失败：%s",
++                       stream_error ? stream_error->message : "GStreamer 错误");
++      g_clear_error(&stream_error);
++    } else if (message != NULL && GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS) {
++      portal_error_set(error, "capture-failed", "屏幕流在产生画面之前结束。");
++    } else {
++      portal_error_set(error, "capture-failed", "等待屏幕画面超时（%u 秒）。",
++                       (unsigned)(CAPTURE_TIMEOUT_NS / GST_SECOND));
++    }
++    if (message != NULL) gst_message_unref(message);
++    gst_object_unref(bus);
++    gst_element_set_state(pipeline, GST_STATE_NULL);
++    gst_object_unref(sink);
++    gst_object_unref(pipeline);
++    close(fd);
++    return NULL;
++  }
++
++  GByteArray *png = NULL;
++  GstCaps *caps = gst_sample_get_caps(sample);
++  gint width = 0, height = 0;
++  if (caps != NULL) {
++    const GstStructure *structure = gst_caps_get_structure(caps, 0);
++    gst_structure_get_int(structure, "width", &width);
++    gst_structure_get_int(structure, "height", &height);
++  }
++  GstBuffer *buffer = gst_sample_get_buffer(sample);
++  GstMapInfo map;
++  if (width > 0 && height > 0 && buffer != NULL && gst_buffer_map(buffer, &map, GST_MAP_READ)) {
++    png = g_byte_array_sized_new(map.size);
++    g_byte_array_append(png, map.data, map.size);
++    gst_buffer_unmap(buffer, &map);
++    *out_width = width;
++    *out_height = height;
++  } else {
++    portal_error_set(error, "capture-failed", "截图管线没有返回有效的 PNG 画面。");
++  }
++
++  gst_sample_unref(sample);
++  gst_element_set_state(pipeline, GST_STATE_NULL);
++  gst_object_unref(sink);
++  gst_object_unref(pipeline);
++  close(fd);
++  return png;
++}
++
++static gboolean notify_dbus(Portal *portal, const char *method, GVariant *parameters, PortalError *error) {
++  GError *dbus_error = NULL;
++  GVariant *reply = g_dbus_connection_call_sync(
++      portal->bus, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, "org.freedesktop.portal.RemoteDesktop", method,
++      parameters, NULL, G_DBUS_CALL_FLAGS_NONE, INPUT_CALL_TIMEOUT_MS, NULL, &dbus_error);
++  if (reply == NULL) {
++    fail_dbus(error, dbus_error, "portal 输入调用失败");
++    g_clear_error(&dbus_error);
++    return FALSE;
++  }
++  g_variant_unref(reply);
++  return TRUE;
++}
++
++static gboolean check_input(Portal *portal, guint required, PortalError *error) {
++  if (!portal->active || portal->session_path == NULL) {
++    portal_error_set(error, "no-session", "桌面 portal 会话尚未授权或已被关闭；请重新调用 permissions(request:true)。");
++    return FALSE;
++  }
++  if ((portal->devices & required) != required) {
++    portal_error_set(error, "permission-required", "桌面 portal 会话没有获得所需的输入设备权限；请重新授权。");
++    return FALSE;
++  }
++  return TRUE;
++}
++
++static gboolean notify_pointer_absolute(Portal *portal, guint node, gdouble x, gdouble y, PortalError *error) {
++  if (!check_input(portal, DEVICE_POINTER, error)) return FALSE;
++  if (find_stream(portal, node) == NULL) {
++    portal_error_set(error, "bad-argument", "portal 会话中没有 PipeWire 节点 %u。", node);
++    return FALSE;
++  }
++  GVariantBuilder options;
++  g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
++  return notify_dbus(portal, "NotifyPointerMotionAbsolute",
++                     g_variant_new("(o@a{sv}udd)", portal->session_path, g_variant_builder_end(&options), node, x, y),
++                     error);
++}
++
++static gboolean notify_button(Portal *portal, gint button, guint state, PortalError *error) {
++  if (!check_input(portal, DEVICE_POINTER, error)) return FALSE;
++  GVariantBuilder options;
++  g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
++  return notify_dbus(portal, "NotifyPointerButton",
++                     g_variant_new("(o@a{sv}iu)", portal->session_path, g_variant_builder_end(&options), button,
++                                   state),
++                     error);
++}
++
++static gboolean notify_axis_discrete(Portal *portal, guint axis, gint steps, PortalError *error) {
++  if (!check_input(portal, DEVICE_POINTER, error)) return FALSE;
++  GVariantBuilder options;
++  g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
++  return notify_dbus(portal, "NotifyPointerAxisDiscrete",
++                     g_variant_new("(o@a{sv}ui)", portal->session_path, g_variant_builder_end(&options), axis,
++                                   steps),
++                     error);
++}
++
++static gboolean notify_keysym(Portal *portal, gint keysym, guint state, PortalError *error) {
++  if (!check_input(portal, DEVICE_KEYBOARD, error)) return FALSE;
++  GVariantBuilder options;
++  g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
++  return notify_dbus(portal, "NotifyKeyboardKeysym",
++                     g_variant_new("(o@a{sv}iu)", portal->session_path, g_variant_builder_end(&options), keysym,
++                                   state),
++                     error);
++}
++
++static gboolean release_button_quietly(Portal *portal, gint button) {
++  PortalError ignored = {0};
++  gboolean ok = notify_button(portal, button, 0, &ignored);
++  portal_error_clear(&ignored);
++  return ok;
++}
++
++static gboolean input_click(Portal *portal, guint node, gdouble x, gdouble y, gint button, guint count,
++                            PortalError *error) {
++  if (!notify_pointer_absolute(portal, node, x, y, error)) return FALSE;
++  for (guint i = 0; i < count; i++) {
++    if (!notify_button(portal, button, 1, error)) return FALSE;
++    if (!notify_button(portal, button, 0, error)) {
++      release_button_quietly(portal, button);
++      return FALSE;
++    }
++    if (i + 1 < count) g_usleep(60000);
++  }
++  return TRUE;
++}
++
++static gboolean input_hold(Portal *portal, guint node, gdouble x, gdouble y, gint button, guint duration_ms,
++                           PortalError *error) {
++  if (!notify_pointer_absolute(portal, node, x, y, error)) return FALSE;
++  if (!notify_button(portal, button, 1, error)) return FALSE;
++  g_usleep((gulong)duration_ms * 1000ul);
++  if (!notify_button(portal, button, 0, error)) {
++    release_button_quietly(portal, button);
++    return FALSE;
++  }
++  return TRUE;
++}
++
++static gboolean input_drag(Portal *portal, guint node, gdouble from_x, gdouble from_y, gdouble to_x, gdouble to_y,
++                           guint duration_ms, PortalError *error) {
++  if (!notify_pointer_absolute(portal, node, from_x, from_y, error)) return FALSE;
++  if (!notify_button(portal, BTN_LEFT, 1, error)) return FALSE;
++  const guint steps = 18;
++  const gulong step_delay = (gulong)(duration_ms > 0 ? duration_ms : 1) * 1000ul / steps;
++  for (guint i = 1; i <= steps; i++) {
++    gdouble t = (gdouble)i / (gdouble)steps;
++    gdouble x = from_x + (to_x - from_x) * t;
++    gdouble y = from_y + (to_y - from_y) * t;
++    if (!notify_pointer_absolute(portal, node, x, y, error)) {
++      release_button_quietly(portal, BTN_LEFT);
++      return FALSE;
++    }
++    if (step_delay > 0) g_usleep(step_delay);
++  }
++  if (!notify_button(portal, BTN_LEFT, 0, error)) {
++    release_button_quietly(portal, BTN_LEFT);
++    return FALSE;
++  }
++  return TRUE;
++}
++
++static gboolean input_key_combo(Portal *portal, gint keysym, const gint *modifiers, guint modifier_count,
++                                PortalError *error) {
++  GArray *pressed = g_array_new(FALSE, FALSE, sizeof(gint));
++  for (guint i = 0; i < modifier_count; i++) {
++    if (!notify_keysym(portal, modifiers[i], 1, error)) goto fail;
++    gint value = modifiers[i];
++    g_array_append_val(pressed, value);
++  }
++  if (!notify_keysym(portal, keysym, 1, error)) goto fail;
++  if (!notify_keysym(portal, keysym, 0, error)) goto fail;
++  for (guint i = pressed->len; i > 0; i--) {
++    gint value = g_array_index(pressed, gint, i - 1);
++    if (!notify_keysym(portal, value, 0, error)) goto fail;
++  }
++  g_array_free(pressed, TRUE);
++  return TRUE;
++
++fail:
++  for (guint i = pressed->len; i > 0; i--) {
++    gint value = g_array_index(pressed, gint, i - 1);
++    PortalError ignored = {0};
++    notify_keysym(portal, value, 0, &ignored);
++    portal_error_clear(&ignored);
++  }
++  g_array_free(pressed, TRUE);
++  return FALSE;
++}
++
++static gboolean input_type_text(Portal *portal, const char *text, PortalError *error) {
++  if (!check_input(portal, DEVICE_KEYBOARD, error)) return FALSE;
++  const char *cursor = text;
++  while (*cursor != '\0') {
++    gunichar character = g_utf8_get_char(cursor);
++    cursor = g_utf8_next_char(cursor);
++    gint keysym = 0;
++    if (character == '\n') {
++      keysym = 0xff0d; /* Return */
++    } else if (character == '\t') {
++      keysym = 0xff09; /* Tab */
++    } else if (character < 0x20) {
++      continue;
++    } else if (character <= 0x7e) {
++      keysym = (gint)character;
++    } else {
++      keysym = 0x01000000 | (gint)character;
++    }
++    if (!notify_keysym(portal, keysym, 1, error)) return FALSE;
++    if (!notify_keysym(portal, keysym, 0, error)) return FALSE;
++    g_usleep(3000);
++  }
++  return TRUE;
++}
++
++static char *encode_base64(const char *text, gsize length) {
++  return g_base64_encode((const guchar *)text, length);
++}
++
++static void write_response(const char *id, const char *status, const char *payload) {
++  if (payload != NULL) {
++    printf("%s\t%s\t%s\n", id, status, payload);
++  } else {
++    printf("%s\t%s\n", id, status);
++  }
++  fflush(stdout);
++}
++
++static void write_ok(const char *id) {
++  write_response(id, "OK", NULL);
++}
++
++static void write_ok_payload(const char *id, const char *payload) {
++  write_response(id, "OK", payload);
++}
++
++static void write_error(const char *id, PortalError *error) {
++  const char *code = error->code != NULL ? error->code : "portal-error";
++  char *message = error->message != NULL ? error->message : g_strdup("桌面 portal 操作失败。");
++  char *encoded = encode_base64(message, strlen(message));
++  printf("%s\tERR\t%s\t%s\n", id, code, encoded);
++  fflush(stdout);
++  g_free(encoded);
++  if (error->message == NULL) g_free(message);
++}
++
++static void status_payload(Portal *portal, GString *out) {
++  gboolean usable = is_portal_usable(portal);
++  g_string_append_printf(out, "portal=%d\n", portal->portal_available ? 1 : 0);
++  g_string_append_printf(out, "usable=%d\n", usable ? 1 : 0);
++  g_string_append_printf(out, "gst=%d\n", portal->gst_ready ? 1 : 0);
++  g_string_append_printf(out, "session=%d\n", portal->active ? 1 : 0);
++  g_string_append_printf(out, "input=%d\n",
++                         portal->active && (portal->devices & DEVICE_TYPES) == DEVICE_TYPES ? 1 : 0);
++  g_string_append_printf(out, "screen=%d\n", portal->active && portal->stream_count > 0 ? 1 : 0);
++  GString *notes = g_string_new(NULL);
++  if (portal->portal_note != NULL) {
++    if (notes->len > 0) g_string_append(notes, " ");
++    g_string_append(notes, portal->portal_note);
++  }
++  if (portal->gst_note != NULL) {
++    if (notes->len > 0) g_string_append(notes, " ");
++    g_string_append(notes, portal->gst_note);
++  }
++  if (portal->note != NULL) {
++    if (notes->len > 0) g_string_append(notes, " ");
++    g_string_append(notes, portal->note);
++  }
++  char *encoded_notes = encode_base64(notes->str, notes->len);
++  g_string_append_printf(out, "note=%s\n", encoded_notes);
++  g_free(encoded_notes);
++  g_string_free(notes, TRUE);
++}
++
++static void authorize_payload(Portal *portal, GString *out) {
++  char *notes = g_strdup(portal->note != NULL ? portal->note : "");
++  char *encoded_notes = encode_base64(notes, strlen(notes));
++  g_string_append_printf(out, "note=%s\n", encoded_notes);
++  g_free(encoded_notes);
++  g_free(notes);
++  for (guint i = 0; i < portal->stream_count; i++) {
++    PortalStream *stream = &portal->streams[i];
++    char *encoded_id = encode_base64(stream->id != NULL ? stream->id : "", stream->id != NULL ? strlen(stream->id) : 0);
++    g_string_append_printf(out, "stream\t%u\t%s\t%u\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", stream->node,
++                           encoded_id, stream->source_type, stream->has_position ? 1 : 0, stream->position_x,
++                           stream->position_y, stream->has_size ? 1 : 0, stream->logical_width,
++                           stream->logical_height, stream->pixel_width, stream->pixel_height);
++    g_free(encoded_id);
++  }
++}
++
++static char *payload_base64(GString *payload) {
++  char *encoded = encode_base64(payload->str, payload->len);
++  return encoded;
++}
++
++static gboolean parse_double(const char *text, gdouble *out) {
++  char *end = NULL;
++  errno = 0;
++  double value = g_ascii_strtod(text, &end);
++  if (errno != 0 || end == text || *end != '\0' || value != value || value > 1e9 || value < -1e9) return FALSE;
++  *out = value;
++  return TRUE;
++}
++
++static gboolean parse_uint(const char *text, guint *out) {
++  char *end = NULL;
++  errno = 0;
++  unsigned long value = strtoul(text, &end, 10);
++  if (errno != 0 || end == text || *end != '\0' || value > G_MAXUINT) return FALSE;
++  *out = (guint)value;
++  return TRUE;
++}
++
++static gboolean parse_int(const char *text, gint *out) {
++  char *end = NULL;
++  errno = 0;
++  long value = strtol(text, &end, 10);
++  if (errno != 0 || end == text || *end != '\0' || value < G_MININT || value > G_MAXINT) return FALSE;
++  *out = (gint)value;
++  return TRUE;
++}
++
++static void handle_status(Portal *portal, const char *id) {
++  GString *payload = g_string_new(NULL);
++  status_payload(portal, payload);
++  char *encoded = payload_base64(payload);
++  write_ok_payload(id, encoded);
++  g_free(encoded);
++  g_string_free(payload, TRUE);
++}
++
++static void handle_authorize(Portal *portal, const char *id) {
++  PortalError error = {0};
++  if (!portal_authorize(portal, &error)) {
++    if (error.code == NULL) portal_error_set(&error, "portal-failed", "桌面 portal 授权失败。");
++    write_error(id, &error);
++    portal_error_clear(&error);
++    return;
++  }
++
++  /* Probe streams that did not advertise a logical size (often window streams)
++   * so the backend can give them a usable desktop rectangle before the first
++   * screenshot request. */
++  for (guint i = 0; i < portal->stream_count; i++) {
++    if (portal->streams[i].has_size && portal->streams[i].pixel_width > 0) continue;
++    if (!portal_probe_stream(portal, &portal->streams[i], &error)) {
++      if (error.code == NULL) portal_error_set(&error, "capture-failed", "无法探测所共享画面的尺寸。");
++      portal_close_session(portal);
++      write_error(id, &error);
++      portal_error_clear(&error);
++      return;
++    }
++  }
++
++  GString *payload = g_string_new(NULL);
++  authorize_payload(portal, payload);
++  char *encoded = payload_base64(payload);
++  write_ok_payload(id, encoded);
++  g_free(encoded);
++  g_string_free(payload, TRUE);
++}
++
++static void handle_capture(Portal *portal, const char *id, guint node) {
++  PortalError error = {0};
++  drain_portal_events(portal);
++  gint width = 0, height = 0;
++  GByteArray *png = portal_capture_png(portal, node, &width, &height, &error);
++  if (png == NULL) {
++    if (error.code == NULL) portal_error_set(&error, "capture-failed", "截图失败。");
++    write_error(id, &error);
++    portal_error_clear(&error);
++    return;
++  }
++  char *encoded = encode_base64((const char *)png->data, png->len);
++  char *payload = g_strdup_printf("%d\t%d\t%s", width, height, encoded);
++  write_ok_payload(id, payload);
++  g_free(payload);
++  g_free(encoded);
++  g_byte_array_unref(png);
++}
++
++static void handle_pointer(Portal *portal, const char *id, guint node, gdouble x, gdouble y) {
++  PortalError error = {0};
++  drain_portal_events(portal);
++  if (!notify_pointer_absolute(portal, node, x, y, &error)) {
++    write_error(id, &error);
++    portal_error_clear(&error);
++    return;
++  }
++  write_ok(id);
++}
++
++static void handle_click(Portal *portal, const char *id, guint node, gdouble x, gdouble y, gint button,
++                         guint count) {
++  PortalError error = {0};
++  drain_portal_events(portal);
++  if (!input_click(portal, node, x, y, button, count, &error)) {
++    write_error(id, &error);
++    portal_error_clear(&error);
++    return;
++  }
++  write_ok(id);
++}
++
++static void handle_hold(Portal *portal, const char *id, guint node, gdouble x, gdouble y, gint button,
++                        guint duration_ms) {
++  PortalError error = {0};
++  drain_portal_events(portal);
++  if (!input_hold(portal, node, x, y, button, duration_ms, &error)) {
++    write_error(id, &error);
++    portal_error_clear(&error);
++    return;
++  }
++  write_ok(id);
++}
++
++static void handle_scroll(Portal *portal, const char *id, guint node, gdouble x, gdouble y, guint axis,
++                          gint steps) {
++  PortalError error = {0};
++  drain_portal_events(portal);
++  if (!notify_pointer_absolute(portal, node, x, y, &error) || !notify_axis_discrete(portal, axis, steps, &error)) {
++    write_error(id, &error);
++    portal_error_clear(&error);
++    return;
++  }
++  write_ok(id);
++}
++
++static void handle_drag(Portal *portal, const char *id, guint node, gdouble from_x, gdouble from_y, gdouble to_x,
++                        gdouble to_y, guint duration_ms) {
++  PortalError error = {0};
++  drain_portal_events(portal);
++  if (!input_drag(portal, node, from_x, from_y, to_x, to_y, duration_ms, &error)) {
++    write_error(id, &error);
++    portal_error_clear(&error);
++    return;
++  }
++  write_ok(id);
++}
++
++static void handle_key(Portal *portal, const char *id, gint keysym, char **modifier_args, guint modifier_count) {
++  PortalError error = {0};
++  drain_portal_events(portal);
++  gint *modifiers = g_new0(gint, modifier_count > 0 ? modifier_count : 1);
++  gboolean valid = TRUE;
++  for (guint i = 0; i < modifier_count; i++) {
++    if (!parse_int(modifier_args[i], &modifiers[i])) {
++      valid = FALSE;
++      break;
++    }
++  }
++  if (!valid) {
++    portal_error_set(&error, "bad-argument", "按键修饰符无效。");
++  } else if (!input_key_combo(portal, keysym, modifiers, modifier_count, &error)) {
++    if (error.code == NULL) portal_error_set(&error, "portal-error", "发送按键失败。");
++  }
++  if (error.code != NULL) {
++    write_error(id, &error);
++    portal_error_clear(&error);
++  } else {
++    write_ok(id);
++  }
++  g_free(modifiers);
++}
++
++static void handle_type(Portal *portal, const char *id, const char *encoded_text) {
++  PortalError error = {0};
++  drain_portal_events(portal);
++  gsize length = 0;
++  guchar *text = g_base64_decode(encoded_text, &length);
++  if (text == NULL || !g_utf8_validate((const gchar *)text, (gssize)length, NULL)) {
++    portal_error_set(&error, "bad-argument", "输入文本不是有效的 UTF-8。");
++  } else {
++    char *terminated = g_strndup((const gchar *)text, length);
++    if (!input_type_text(portal, terminated, &error)) {
++      if (error.code == NULL) portal_error_set(&error, "portal-error", "输入文本失败。");
++    }
++    g_free(terminated);
++  }
++  g_free(text);
++  if (error.code != NULL) {
++    write_error(id, &error);
++    portal_error_clear(&error);
++  } else {
++    write_ok(id);
++  }
++}
++
++static void handle_quit(Portal *portal, const char *id) {
++  (void)portal;
++  write_ok(id);
++}
++
++int main(int argc, char **argv) {
++  (void)argc;
++  (void)argv;
++  signal(SIGPIPE, SIG_IGN);
++  setvbuf(stdout, NULL, _IOLBF, 0);
++
++  Portal *portal = g_new0(Portal, 1);
++  portal_initialize(portal);
++
++  char *line = NULL;
++  size_t capacity = 0;
++  ssize_t length = 0;
++  while ((length = getline(&line, &capacity, stdin)) > 0) {
++    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
++      line[--length] = '\0';
++    }
++    if (length == 0) continue;
++
++    char *save_pointer = NULL;
++    char *id = strtok_r(line, "\t", &save_pointer);
++    char *command = strtok_r(NULL, "\t", &save_pointer);
++    if (id == NULL || command == NULL) {
++      continue;
++    }
++
++    drain_portal_events(portal);
++
++    PortalError error = {0};
++    if (strcmp(command, "PING") == 0) {
++      write_ok(id);
++    } else if (strcmp(command, "STATUS") == 0) {
++      handle_status(portal, id);
++    } else if (strcmp(command, "AUTHORIZE") == 0) {
++      handle_authorize(portal, id);
++    } else if (strcmp(command, "CAPTURE") == 0) {
++      guint node = 0;
++      char *arg = strtok_r(NULL, "\t", &save_pointer);
++      if (arg == NULL || !parse_uint(arg, &node)) {
++        portal_error_set(&error, "bad-argument", "CAPTURE 需要节点编号。");
++        write_error(id, &error);
++      } else {
++        handle_capture(portal, id, node);
++      }
++    } else if (strcmp(command, "POINTER") == 0) {
++      guint node = 0;
++      gdouble x = 0, y = 0;
++      char *arg_node = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_x = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_y = strtok_r(NULL, "\t", &save_pointer);
++      if (arg_node == NULL || arg_x == NULL || arg_y == NULL || !parse_uint(arg_node, &node) ||
++          !parse_double(arg_x, &x) || !parse_double(arg_y, &y)) {
++        portal_error_set(&error, "bad-argument", "POINTER 参数无效。");
++        write_error(id, &error);
++      } else {
++        handle_pointer(portal, id, node, x, y);
++      }
++    } else if (strcmp(command, "CLICK") == 0 || strcmp(command, "HOLD") == 0) {
++      guint node = 0, count_or_duration = 0;
++      gdouble x = 0, y = 0;
++      gint button = BTN_LEFT;
++      char *arg_node = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_x = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_y = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_button = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_last = strtok_r(NULL, "\t", &save_pointer);
++      if (arg_node == NULL || arg_x == NULL || arg_y == NULL || arg_button == NULL || arg_last == NULL ||
++          !parse_uint(arg_node, &node) || !parse_double(arg_x, &x) || !parse_double(arg_y, &y) ||
++          !parse_int(arg_button, &button) || !parse_uint(arg_last, &count_or_duration)) {
++        portal_error_set(&error, "bad-argument", "CLICK/HOLD 参数无效。");
++        write_error(id, &error);
++      } else if (strcmp(command, "CLICK") == 0) {
++        count_or_duration = CLAMP(count_or_duration, 1u, 3u);
++        handle_click(portal, id, node, x, y, button, count_or_duration);
++      } else {
++        count_or_duration = CLAMP(count_or_duration, 50u, 10000u);
++        handle_hold(portal, id, node, x, y, button, count_or_duration);
++      }
++    } else if (strcmp(command, "SCROLL") == 0) {
++      guint node = 0, axis = 0;
++      gdouble x = 0, y = 0;
++      gint steps = 0;
++      char *arg_node = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_x = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_y = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_axis = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_steps = strtok_r(NULL, "\t", &save_pointer);
++      if (arg_node == NULL || arg_x == NULL || arg_y == NULL || arg_axis == NULL || arg_steps == NULL ||
++          !parse_uint(arg_node, &node) || !parse_double(arg_x, &x) || !parse_double(arg_y, &y) ||
++          !parse_uint(arg_axis, &axis) || axis > 1 || !parse_int(arg_steps, &steps)) {
++        portal_error_set(&error, "bad-argument", "SCROLL 参数无效。");
++        write_error(id, &error);
++      } else {
++        handle_scroll(portal, id, node, x, y, axis, steps);
++      }
++    } else if (strcmp(command, "DRAG") == 0) {
++      guint node = 0, duration_ms = 0;
++      gdouble from_x = 0, from_y = 0, to_x = 0, to_y = 0;
++      char *arg_node = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_from_x = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_from_y = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_to_x = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_to_y = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_duration = strtok_r(NULL, "\t", &save_pointer);
++      if (arg_node == NULL || arg_from_x == NULL || arg_from_y == NULL || arg_to_x == NULL ||
++          arg_to_y == NULL || arg_duration == NULL || !parse_uint(arg_node, &node) ||
++          !parse_double(arg_from_x, &from_x) || !parse_double(arg_from_y, &from_y) ||
++          !parse_double(arg_to_x, &to_x) || !parse_double(arg_to_y, &to_y) ||
++          !parse_uint(arg_duration, &duration_ms)) {
++        portal_error_set(&error, "bad-argument", "DRAG 参数无效。");
++        write_error(id, &error);
++      } else {
++        duration_ms = CLAMP(duration_ms, 50u, 5000u);
++        handle_drag(portal, id, node, from_x, from_y, to_x, to_y, duration_ms);
++      }
++    } else if (strcmp(command, "KEY") == 0) {
++      gint keysym = 0;
++      char *arg_keysym = strtok_r(NULL, "\t", &save_pointer);
++      char *arg_count = strtok_r(NULL, "\t", &save_pointer);
++      guint count = 0;
++      if (arg_keysym == NULL || arg_count == NULL || !parse_int(arg_keysym, &keysym) ||
++          !parse_uint(arg_count, &count) || count > 16) {
++        portal_error_set(&error, "bad-argument", "KEY 参数无效。");
++        write_error(id, &error);
++      } else {
++        char *modifiers[16];
++        for (guint i = 0; i < count; i++) {
++          modifiers[i] = strtok_r(NULL, "\t", &save_pointer);
++          if (modifiers[i] == NULL) {
++            portal_error_set(&error, "bad-argument", "KEY 修饰键数量不符。");
++            break;
++          }
++        }
++        if (error.code != NULL) {
++          write_error(id, &error);
++        } else {
++          handle_key(portal, id, keysym, modifiers, count);
++        }
++      }
++    } else if (strcmp(command, "TYPE") == 0) {
++      char *encoded_text = strtok_r(NULL, "\t", &save_pointer);
++      if (encoded_text == NULL) {
++        /* An empty text field is a no-op, not a malformed command. */
++        write_ok(id);
++      } else {
++        handle_type(portal, id, encoded_text);
++      }
++    } else if (strcmp(command, "QUIT") == 0) {
++      handle_quit(portal, id);
++      break;
++    } else {
++      portal_error_set(&error, "bad-argument", "未知的辅助进程命令：%s", command);
++      write_error(id, &error);
++    }
++    portal_error_clear(&error);
++  }
++
++  free(line);
++  portal_destroy(portal);
++  return 0;
++}
+diff --git a/app/test/desktop/control/desktop_control_service_test.dart b/app/test/desktop/control/desktop_control_service_test.dart
+index 77326e43a09e67311b55cc9d842a645e4ac5fb48..035f437ec4c2430e74c9e909f73a07aca5b8046d 100644
+--- a/app/test/desktop/control/desktop_control_service_test.dart
++++ b/app/test/desktop/control/desktop_control_service_test.dart
+@@ -563,4 +563,26 @@ void main() {
+     expect(scroll.isError, isFalse);
+     expect(backend.scrolls.single.point, const Offset(20, 15));
+   });
++  test('a session with only shared windows defaults screen to the first window', () async {
++    const sharedWindow = DesktopWindow(
++      id: 'w7',
++      title: '共享窗口',
++      app: 'Wayland 共享窗口',
++      toolkit: 'wayland-portal',
++      bounds: DesktopRect(0, 0, 100, 50),
++      displayId: 'portal',
++      accessibility: DesktopAccessibility.none,
++      accessibilityNote: 'portal 不提供窗口激活或无障碍元素树；键盘输入发送到当前焦点。',
++    );
++    final backend = FakeBackend(displayList: const [], windowList: const [sharedWindow]);
++    final service = DesktopControlService(backend: backend);
++    final screen = await service.call('screen', const {'image': true});
++    expect(screen.isError, isFalse);
++    expect(screen.text, contains('观测 o1：窗口「共享窗口」'));
++    expect(screen.text, isNot(contains('没有可用的显示器')));
++    final tap = await service.call('tap', const {'observation': 'o1', 'x': 10, 'y': 10});
++    expect(tap.isError, isFalse);
++    expect(backend.clicks.single.point, const Offset(5, 5));
++    expect(backend.activated, ['w7']);
++  });
+ }
+diff --git a/app/test/desktop/control/linux_backend_environment_test.dart b/app/test/desktop/control/linux_backend_environment_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..55faf20108fd9661595d91c5f29a090e75da536e
+--- /dev/null
++++ b/app/test/desktop/control/linux_backend_environment_test.dart
+@@ -0,0 +1,16 @@
++import 'package:dsh_app/desktop/control/linux_backend.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test('explicit X11 sessions keep the X11 backend path', () {
++    expect(linuxWaylandSession({'XDG_SESSION_TYPE': 'x11', 'WAYLAND_DISPLAY': 'wayland-0'}), isFalse);
++    expect(linuxWaylandSession({'XDG_SESSION_TYPE': 'x11', 'DISPLAY': ':0'}), isFalse);
++  });
++
++  test('Wayland sessions and inherited Wayland sockets use the portal path', () {
++    expect(linuxWaylandSession({'XDG_SESSION_TYPE': 'wayland', 'DISPLAY': ':0'}), isTrue);
++    expect(linuxWaylandSession({'WAYLAND_DISPLAY': 'wayland-0'}), isTrue);
++    expect(linuxWaylandSession({'XDG_SESSION_TYPE': 'wayland'}), isTrue);
++    expect(linuxWaylandSession({}), isFalse);
++  });
++}
+diff --git a/app/test/desktop/control/wayland_backend_test.dart b/app/test/desktop/control/wayland_backend_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..14be60448fe700cab7a2cc2b4acd77a206bfb73e
+--- /dev/null
++++ b/app/test/desktop/control/wayland_backend_test.dart
+@@ -0,0 +1,440 @@
++import 'dart:typed_data';
++
++import 'package:dsh_app/desktop/control/control_types.dart';
++import 'package:dsh_app/desktop/control/desktop_backend.dart';
++import 'package:dsh_app/desktop/control/wayland_backend.dart';
++import 'package:dsh_app/desktop/control/wayland_portal.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:image/image.dart' as img;
++
++Uint8List _png(int width, int height) {
++  final image = img.Image(width: width, height: height);
++  img.fill(image, color: img.ColorRgba8(20, 30, 40, 255));
++  return img.encodePng(image);
++}
++
++class FakePortalBridge implements WaylandPortalBridge {
++  PortalStatus statusState = const PortalStatus(
++    portalAvailable: true,
++    usable: true,
++    gstReady: true,
++    active: false,
++    input: false,
++    screen: false,
++  );
++
++  List<PortalStreamInfo> streams = const [];
++  int authorizeCalls = 0;
++  DesktopControlException? authorizeError;
++  DesktopControlException? captureError;
++  DesktopControlException? clickError;
++  bool disposed = false;
++
++  final captureNodes = <int>[];
++  final captureResults = <int, PortalCapture>{};
++  final pointers = <({int node, double x, double y})>[];
++  final clicks = <({int node, double x, double y, int button, int count})>[];
++  final holds = <({int node, double x, double y, int button, int durationMs})>[];
++  final scrolls = <({int node, double x, double y, int axis, int steps})>[];
++  final drags = <({int node, double fromX, double fromY, double toX, double toY, int durationMs})>[];
++  final keys = <({int keysym, List<int> modifiers})>[];
++  final typed = <String>[];
++
++  void activate() {
++    statusState = const PortalStatus(
++      portalAvailable: true,
++      usable: true,
++      gstReady: true,
++      active: true,
++      input: true,
++      screen: true,
++    );
++  }
++
++  void deactivate() {
++    statusState = const PortalStatus(
++      portalAvailable: true,
++      usable: true,
++      gstReady: true,
++      active: false,
++      input: false,
++      screen: false,
++    );
++  }
++
++  @override
++  Future<PortalStatus> status() async => statusState;
++
++  @override
++  Future<List<PortalStreamInfo>> authorize() async {
++    authorizeCalls++;
++    final error = authorizeError;
++    if (error != null) throw error;
++    activate();
++    return streams;
++  }
++
++  @override
++  Future<PortalCapture> capture(int node) async {
++    captureNodes.add(node);
++    final error = captureError;
++    if (error != null) throw error;
++    return captureResults[node] ?? PortalCapture(png: _png(100, 100), width: 100, height: 100);
++  }
++
++  @override
++  Future<void> pointer(int node, double x, double y) async => pointers.add((node: node, x: x, y: y));
++
++  @override
++  Future<void> click(int node, double x, double y, {required int button, required int count}) async {
++    final error = clickError;
++    if (error != null) throw error;
++    clicks.add((node: node, x: x, y: y, button: button, count: count));
++  }
++
++  @override
++  Future<void> hold(int node, double x, double y, {required int button, required int durationMs}) async =>
++      holds.add((node: node, x: x, y: y, button: button, durationMs: durationMs));
++
++  @override
++  Future<void> scroll(int node, double x, double y, int axis, int steps) async =>
++      scrolls.add((node: node, x: x, y: y, axis: axis, steps: steps));
++
++  @override
++  Future<void> drag(int node, double fromX, double fromY, double toX, double toY, int durationMs) async =>
++      drags.add((node: node, fromX: fromX, fromY: fromY, toX: toX, toY: toY, durationMs: durationMs));
++
++  @override
++  Future<void> key(int keysym, List<int> modifiers) async => keys.add((keysym: keysym, modifiers: modifiers));
++
++  @override
++  Future<void> typeText(String text) async => typed.add(text);
++
++  @override
++  Future<void> dispose() async {
++    disposed = true;
++  }
++}
++
++const _monitor = PortalStreamInfo(
++  node: 10,
++  id: 'mon-a',
++  sourceType: 1,
++  hasPosition: true,
++  positionX: 0,
++  positionY: 0,
++  logicalWidth: 800,
++  logicalHeight: 600,
++  pixelWidth: 1600,
++  pixelHeight: 1200,
++);
++
++const _secondMonitor = PortalStreamInfo(
++  node: 20,
++  id: 'mon-b',
++  sourceType: 1,
++  hasPosition: true,
++  positionX: 820,
++  positionY: 0,
++  logicalWidth: 400,
++  logicalHeight: 300,
++  pixelWidth: 400,
++  pixelHeight: 300,
++);
++
++const _window = PortalStreamInfo(
++  node: 30,
++  id: 'win-a',
++  sourceType: 2,
++  hasPosition: false,
++  positionX: 0,
++  positionY: 0,
++  logicalWidth: 320,
++  logicalHeight: 240,
++  pixelWidth: 640,
++  pixelHeight: 480,
++);
++
++Future<WaylandDesktopBackend> _authorized(FakePortalBridge bridge, List<PortalStreamInfo> streams) async {
++  bridge.streams = streams;
++  final backend = WaylandDesktopBackend(bridge);
++  final permissions = await backend.requestPermissions();
++  expect(permissions.canInput, isTrue);
++  expect(permissions.canCapture, isTrue);
++  return backend;
++}
++
++Matcher _exception(String code) => throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', code));
++
++void main() {
++  group('WaylandDesktopBackend authorization', () {
++    test('requires explicit portal authorization', () async {
++      final bridge = FakePortalBridge();
++      final backend = WaylandDesktopBackend(bridge);
++      final permissions = await backend.permissions();
++      expect(permissions.session, 'wayland');
++      expect(permissions.input, DesktopPermissionState.notDetermined);
++      expect(permissions.screen, DesktopPermissionState.notDetermined);
++      expect(permissions.accessibility, DesktopPermissionState.unsupported);
++      expect(permissions.treeAvailable, isFalse);
++      expect(permissions.notes.join(' '), contains('permissions(request:true)'));
++
++      await expectLater(backend.displays(), _exception('permission-required'));
++      await expectLater(backend.windows(), _exception('permission-required'));
++      await expectLater(backend.capture(const DesktopRect(0, 0, 100, 100)), _exception('permission-required'));
++      await expectLater(backend.click(const Offset(10, 10)), _exception('permission-required'));
++      expect(bridge.authorizeCalls, 0);
++      await backend.dispose();
++    });
++
++    test('authorizes one portal session and exposes selected streams only', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor, _secondMonitor, _window];
++      final backend = WaylandDesktopBackend(bridge);
++      final permissions = await backend.requestPermissions();
++      expect(permissions.input, DesktopPermissionState.granted);
++      expect(permissions.screen, DesktopPermissionState.granted);
++      expect(bridge.authorizeCalls, 1);
++
++      final displays = await backend.displays();
++      expect(displays.map((display) => display.id), ['d10', 'd20']);
++      expect(displays.first.primary, isTrue);
++      expect(displays.first.bounds.x, 0);
++      expect(displays.last.bounds.x, 820);
++      expect(displays.first.pixelWidth, 1600);
++
++      final windows = await backend.windows();
++      expect(windows.single.id, 'w30');
++      expect(windows.single.bounds.y, 632);
++      expect(windows.single.bounds.width, 320);
++      expect(windows.single.hasTree, isFalse);
++      expect(windows.single.accessibilityNote, contains('当前焦点'));
++      await backend.dispose();
++    });
++
++    test('cancelled and timed-out consent are reported as denied without throwing', () async {
++      for (final code in ['portal-cancelled', 'portal-timeout']) {
++        final bridge = FakePortalBridge();
++        bridge.authorizeError = DesktopControlException(code, '授权未完成');
++        final backend = WaylandDesktopBackend(bridge);
++        final permissions = await backend.requestPermissions();
++        expect(permissions.input, DesktopPermissionState.denied);
++        expect(permissions.screen, DesktopPermissionState.denied);
++        expect(permissions.notes.join(' '), contains('授权未完成'));
++        expect(permissions.notes.join(' '), contains('permissions(request:true)'));
++        expect(bridge.authorizeCalls, 1);
++        final after = await backend.permissions();
++        expect(after.screen, DesktopPermissionState.notDetermined);
++        await backend.dispose();
++      }
++    });
++
++    test('cancelled authorization can be requested again', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_window];
++      bridge.authorizeError = const DesktopControlException('portal-cancelled', '取消');
++      final backend = WaylandDesktopBackend(bridge);
++      await backend.requestPermissions();
++      expect(bridge.authorizeCalls, 1);
++      bridge.authorizeError = null;
++      final retried = await backend.requestPermissions();
++      expect(retried.canInput, isTrue);
++      expect(bridge.authorizeCalls, 2);
++      expect((await backend.windows()).single.id, 'w30');
++      await backend.dispose();
++    });
++  });
++
++  group('WaylandDesktopBackend capture', () {
++    test('captures the selected stream and crops a requested sub-region', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor, _secondMonitor, _window];
++      bridge.captureResults[10] = PortalCapture(png: _png(1600, 1200), width: 1600, height: 1200);
++      final backend = await _authorized(bridge, bridge.streams);
++      final displays = await backend.displays();
++
++      final full = await backend.capture(displays.first.bounds);
++      expect(full.width, 1600);
++      expect(full.height, 1200);
++
++      final part = await backend.capture(const DesktopRect(10, 20, 100, 50));
++      expect(part.width, 200);
++      expect(part.height, 100);
++      expect(bridge.captureNodes, [10, 10]);
++      await backend.dispose();
++    });
++
++    test('captures a selected window by id and rejects unknown targets', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor, _window];
++      bridge.captureResults[30] = PortalCapture(png: _png(640, 480), width: 640, height: 480);
++      final backend = await _authorized(bridge, bridge.streams);
++      final window = (await backend.windows()).single;
++
++      final captured = await backend.capture(window.bounds, windowId: window.id);
++      expect(captured.width, 640);
++      expect(captured.height, 480);
++      expect(bridge.captureNodes, [30]);
++
++      await expectLater(backend.capture(window.bounds, windowId: 'w999'), _exception('window-not-found'));
++      await expectLater(backend.capture(const DesktopRect(0, 2000, 100, 100)), _exception('bad-target'));
++      await expectLater(backend.capture(const DesktopRect(0, 0, 1000, 100)), _exception('unsupported'));
++      await backend.dispose();
++    });
++
++    test('portal capture failure is surfaced', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor];
++      bridge.captureError = const DesktopControlException('capture-failed', '没有画面');
++      final backend = await _authorized(bridge, bridge.streams);
++      await expectLater(backend.capture(const DesktopRect(0, 0, 800, 600)), _exception('capture-failed'));
++      await backend.dispose();
++    });
++  });
++
++  group('WaylandDesktopBackend input', () {
++    test('maps global points to the containing stream in logical coordinates', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor, _secondMonitor, _window]);
++
++      await backend.pointerMove(const Offset(850, 10));
++      expect(bridge.pointers.single, (node: 20, x: 30.0, y: 10.0));
++
++      await backend.click(const Offset(100, 100));
++      await backend.click(const Offset(100, 100), button: DesktopClickButton.right);
++      await backend.click(const Offset(100, 100), button: DesktopClickButton.middle, count: 2);
++      expect(bridge.clicks[0], (node: 10, x: 100.0, y: 100.0, button: 0x110, count: 1));
++      expect(bridge.clicks[1].button, 0x111);
++      expect(bridge.clicks[2].button, 0x112);
++      expect(bridge.clicks[2].count, 2);
++
++      await backend.click(const Offset(10, 640));
++      expect(bridge.clicks.last.node, 30);
++      expect(bridge.clicks.last.x, 10.0);
++      expect(bridge.clicks.last.y, 8.0);
++      await backend.dispose();
++    });
++
++    test('maps scroll axes and signed discrete steps', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor]);
++      await backend.scroll(const Offset(50, 50), DesktopScrollDirection.up, amount: 3);
++      await backend.scroll(const Offset(50, 50), DesktopScrollDirection.down, amount: 12);
++      await backend.scroll(const Offset(50, 50), DesktopScrollDirection.left, amount: 2);
++      await backend.scroll(const Offset(50, 50), DesktopScrollDirection.right, amount: 5);
++      expect(bridge.scrolls, [
++        (node: 10, x: 50.0, y: 50.0, axis: 0, steps: -3),
++        (node: 10, x: 50.0, y: 50.0, axis: 0, steps: 12),
++        (node: 10, x: 50.0, y: 50.0, axis: 1, steps: -2),
++        (node: 10, x: 50.0, y: 50.0, axis: 1, steps: 5),
++      ]);
++      await backend.dispose();
++    });
++
++    test('drag stays within one stream and hold passes the button and duration', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor, _secondMonitor]);
++      await backend.drag(const Offset(10, 20), const Offset(300, 200), duration: const Duration(milliseconds: 500));
++      expect(bridge.drags.single, (node: 10, fromX: 10.0, fromY: 20.0, toX: 300.0, toY: 200.0, durationMs: 500));
++
++      await expectLater(backend.drag(const Offset(10, 10), const Offset(850, 10)), _exception('unsupported'));
++      await backend.hold(
++        const Offset(10, 10),
++        button: DesktopClickButton.right,
++        duration: const Duration(milliseconds: 800),
++      );
++      expect(bridge.holds.single, (node: 10, x: 10.0, y: 10.0, button: 0x111, durationMs: 800));
++      await backend.dispose();
++    });
++
++    test('maps key combinations and text to the portal keyboard', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor]);
++      await backend.key('ctrl+shift+t');
++      expect(bridge.keys.single.keysym, 0x74);
++      expect(bridge.keys.single.modifiers, [0xffe3, 0xffe1]);
++
++      await backend.key('ctrl++');
++      expect(bridge.keys.last.keysym, 0x2b);
++      expect(bridge.keys.last.modifiers, [0xffe3]);
++
++      await backend.key('F12');
++      expect(bridge.keys.last.keysym, 0xffc9);
++      expect(bridge.keys.last.modifiers, isEmpty);
++
++      await backend.typeText('héllo\n');
++      expect(bridge.typed.single, 'héllo\n');
++
++      await expectLater(backend.key('notakey'), _exception('bad-argument'));
++      expect(bridge.keys.length, 3);
++      await backend.dispose();
++    });
++
++    test('outside points are rejected before calling the portal', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor]);
++      await expectLater(backend.pointerMove(const Offset(-1, 0)), _exception('outside-bounds'));
++      expect(bridge.pointers, isEmpty);
++      await backend.dispose();
++    });
++  });
++
++  group('WaylandDesktopBackend session lifecycle', () {
++    test('a closed session is not reopened implicitly', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor];
++      final backend = await _authorized(bridge, bridge.streams);
++      bridge.deactivate();
++      final permissions = await backend.permissions();
++      expect(permissions.input, DesktopPermissionState.notDetermined);
++      expect(permissions.screen, DesktopPermissionState.notDetermined);
++      await expectLater(backend.click(const Offset(10, 10)), _exception('permission-required'));
++      expect(bridge.clicks, isEmpty);
++      expect(bridge.authorizeCalls, 1);
++
++      final retried = await backend.requestPermissions();
++      expect(retried.canInput, isTrue);
++      expect(bridge.authorizeCalls, 2);
++      await backend.dispose();
++    });
++
++    test('a helper no-session error becomes permission-required and clears the layout', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor];
++      final backend = await _authorized(bridge, bridge.streams);
++      bridge.clickError = const DesktopControlException('no-session', '会话已关闭');
++      await expectLater(backend.click(const Offset(10, 10)), _exception('permission-required'));
++      bridge.clickError = null;
++      // The fake still reports active, so the backend refreshes its stream
++      // layout through the already-authorized portal session.
++      await backend.click(const Offset(10, 10));
++      expect(bridge.authorizeCalls, 2);
++      await backend.dispose();
++    });
++
++    test('window-only sessions have no displays and target windows directly', () async {
++      final bridge = FakePortalBridge();
++      bridge.captureResults[30] = PortalCapture(png: _png(640, 480), width: 640, height: 480);
++      final backend = await _authorized(bridge, [_window]);
++      expect(await backend.displays(), isEmpty);
++      final windows = await backend.windows();
++      expect(windows.single.displayId, 'portal');
++      final captured = await backend.capture(windows.single.bounds, windowId: windows.single.id);
++      expect(captured.width, 640);
++      await backend.click(const Offset(5, 6));
++      expect(bridge.clicks.single, (node: 30, x: 5.0, y: 6.0, button: 0x110, count: 1));
++      await backend.dispose();
++    });
++
++    test('dispose closes the helper and rejects later calls', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor];
++      final backend = await _authorized(bridge, bridge.streams);
++      await backend.dispose();
++      expect(bridge.disposed, isTrue);
++      await expectLater(backend.permissions(), _exception('unsupported'));
++      await backend.dispose();
++      expect(bridge.disposed, isTrue);
++    });
++  });
++}
+diff --git a/app/test/desktop/control/wayland_keys_test.dart b/app/test/desktop/control/wayland_keys_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..331ffadcd180add1d1a7dee8da6897f9427c947e
+--- /dev/null
++++ b/app/test/desktop/control/wayland_keys_test.dart
+@@ -0,0 +1,42 @@
++import 'package:dsh_app/desktop/control/wayland_keys.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test('maps printable characters and the X11 Unicode range', () {
++    expect(keysymForToken('a'), 0x61);
++    expect(keysymForToken('A'), 0x41);
++    expect(keysymForToken('+'), 0x2b);
++    expect(keysymForToken('你'), 0x01000000 | 0x4f60);
++  });
++
++  test('maps named keys and function keys', () {
++    expect(keysymForToken('Return'), 0xff0d);
++    expect(keysymForToken('Escape'), 0xff1b);
++    expect(keysymForToken('BackSpace'), 0xff08);
++    expect(keysymForToken('Page_Up'), 0xff55);
++    expect(keysymForToken('space'), 0x20);
++    expect(keysymForToken('F1'), 0xffbe);
++    expect(keysymForToken('F12'), 0xffc9);
++    expect(keysymForToken('Control_L'), 0xffe3);
++    expect(keysymForToken('Super_L'), 0xffeb);
++  });
++
++  test('splits combinations into the main keysym and modifiers', () {
++    final combo = keysymsForCombination('ctrl+shift+t');
++    expect(combo.keysym, 0x74);
++    expect(combo.modifiers, [0xffe3, 0xffe1]);
++
++    final plus = keysymsForCombination('control++');
++    expect(plus.keysym, 0x2b);
++    expect(plus.modifiers, [0xffe3]);
++
++    final enter = keysymsForCombination('alt+enter');
++    expect(enter.keysym, 0xff0d);
++    expect(enter.modifiers, [0xffe9]);
++  });
++
++  test('rejects unknown named keys', () {
++    expect(() => keysymForToken('notakey'), throwsFormatException);
++    expect(() => keysymsForCombination('ctrl+notakey'), throwsFormatException);
++  });
++}
+diff --git a/app/test/desktop/control/wayland_layout_test.dart b/app/test/desktop/control/wayland_layout_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..168360e76554b27d6c2c53fce55483d1ec4c070e
+--- /dev/null
++++ b/app/test/desktop/control/wayland_layout_test.dart
+@@ -0,0 +1,123 @@
++import 'package:dsh_app/desktop/control/wayland_portal.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++const _monitorA = PortalStreamInfo(
++  node: 10,
++  id: 'mon-a',
++  sourceType: 1,
++  hasPosition: true,
++  positionX: 0,
++  positionY: 0,
++  logicalWidth: 800,
++  logicalHeight: 600,
++  pixelWidth: 1600,
++  pixelHeight: 1200,
++);
++
++const _monitorB = PortalStreamInfo(
++  node: 20,
++  id: 'mon-b',
++  sourceType: 1,
++  hasPosition: true,
++  positionX: 820,
++  positionY: 0,
++  logicalWidth: 400,
++  logicalHeight: 300,
++  pixelWidth: 400,
++  pixelHeight: 300,
++);
++
++const _windowA = PortalStreamInfo(
++  node: 30,
++  id: 'win-a',
++  sourceType: 2,
++  hasPosition: false,
++  positionX: 0,
++  positionY: 0,
++  logicalWidth: 320,
++  logicalHeight: 240,
++  pixelWidth: 640,
++  pixelHeight: 480,
++);
++
++void main() {
++  test('monitors keep reported positions and windows get virtual rects below them', () {
++    final layout = buildWaylandPortalLayout([_monitorA, _monitorB, _windowA]);
++    expect(layout.displays.map((display) => display.id), ['d10', 'd20']);
++    expect(layout.displays.first.primary, isTrue);
++    expect(layout.displays.last.primary, isFalse);
++    expect(layout.displays.first.bounds.x, 0);
++    expect(layout.displays.last.bounds.x, 820);
++    expect(layout.displays.first.pixelWidth, 1600);
++    expect(layout.displays.first.pixelHeight, 1200);
++    expect(layout.displays.first.name, '显示器 mon-a');
++
++    final window = layout.windows.single;
++    expect(window.id, 'w30');
++    expect(window.displayId, 'd10');
++    expect(window.bounds.x, 0);
++    expect(window.bounds.y, 632);
++    expect(window.bounds.width, 320);
++    expect(window.bounds.height, 240);
++    expect(window.hasTree, isFalse);
++    expect(window.accessibilityNote, contains('当前焦点'));
++
++    final placement = layout.placementForPoint(10, 640);
++    expect(placement, isNotNull);
++    expect(placement!.stream.node, 30);
++    expect(layout.placementForPoint(800, 500), isNull);
++  });
++
++  test('monitors without a complete set of positions fall back to a row layout', () {
++    const noPosition = PortalStreamInfo(
++      node: 11,
++      id: 'mon-a',
++      sourceType: 1,
++      hasPosition: false,
++      positionX: 0,
++      positionY: 0,
++      logicalWidth: 800,
++      logicalHeight: 600,
++      pixelWidth: 800,
++      pixelHeight: 600,
++    );
++    const second = PortalStreamInfo(
++      node: 21,
++      id: 'mon-b',
++      sourceType: 1,
++      hasPosition: false,
++      positionX: 0,
++      positionY: 0,
++      logicalWidth: 400,
++      logicalHeight: 300,
++      pixelWidth: 400,
++      pixelHeight: 300,
++    );
++    final layout = buildWaylandPortalLayout([noPosition, second, _windowA]);
++    expect(layout.displays.first.bounds.x, 0);
++    expect(layout.displays.last.bounds.x, 816);
++    expect(layout.windows.single.bounds.x, 0);
++    expect(layout.windows.single.bounds.y, 632);
++  });
++
++  test('a session with only windows has no display and uses a portal display id', () {
++    final layout = buildWaylandPortalLayout([_windowA]);
++    expect(layout.displays, isEmpty);
++    expect(layout.hasMonitors, isFalse);
++    expect(layout.hasWindows, isTrue);
++    final window = layout.windows.single;
++    expect(window.displayId, 'portal');
++    expect(window.bounds.x, 0);
++    expect(window.bounds.y, 0);
++    final placement = layout.placementForPoint(5, 5);
++    expect(placement!.stream.node, 30);
++  });
++
++  test('empty portal selections produce an empty layout', () {
++    final layout = buildWaylandPortalLayout(const []);
++    expect(layout.placements, isEmpty);
++    expect(layout.displays, isEmpty);
++    expect(layout.windows, isEmpty);
++    expect(layout.placementForPoint(0, 0), isNull);
++  });
++}
+diff --git a/app/test/desktop/control/wayland_payload_test.dart b/app/test/desktop/control/wayland_payload_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c2229896e2963c8261f7d99533c14ed7764da6d
+--- /dev/null
++++ b/app/test/desktop/control/wayland_payload_test.dart
+@@ -0,0 +1,88 @@
++import 'dart:convert';
++import 'dart:typed_data';
++
++import 'package:dsh_app/desktop/control/control_types.dart';
++import 'package:dsh_app/desktop/control/wayland_portal_process.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++String _b64(String text) => base64.encode(utf8.encode(text));
++
++void main() {
++  test('parses the helper status payload and its base64 note', () {
++    final status = parsePortalStatusPayload(
++      'portal=1\nusable=1\ngst=1\nsession=1\ninput=1\nscreen=0\nnote=${_b64('会话已建立')}\n',
++    );
++    expect(status.portalAvailable, isTrue);
++    expect(status.usable, isTrue);
++    expect(status.gstReady, isTrue);
++    expect(status.active, isTrue);
++    expect(status.input, isTrue);
++    expect(status.screen, isFalse);
++    expect(status.note, '会话已建立');
++  });
++
++  test('tolerates a missing or malformed status note', () {
++    expect(parsePortalStatusPayload('portal=0\n').note, '');
++    expect(parsePortalStatusPayload('portal=0\nnote=@@@\n').note, '');
++  });
++
++  test('parses stream metadata including base64 ids and optional position', () {
++    final streams = parsePortalStreamPayload(
++      'note=${_b64('ok')}\n'
++      'stream\t10\t${_b64('mon-a')}\t1\t1\t0\t0\t1\t800\t600\t1600\t1200\n'
++      'stream\t20\t${_b64('win-b')}\t2\t0\t0\t0\t1\t320\t240\t640\t480\n',
++    );
++    expect(streams, hasLength(2));
++    expect(streams[0].node, 10);
++    expect(streams[0].id, 'mon-a');
++    expect(streams[0].isMonitor, isTrue);
++    expect(streams[0].hasPosition, isTrue);
++    expect(streams[0].logicalWidth, 800);
++    expect(streams[0].pixelWidth, 1600);
++    expect(streams[1].node, 20);
++    expect(streams[1].id, 'win-b');
++    expect(streams[1].isWindow, isTrue);
++    expect(streams[1].hasPosition, isFalse);
++    expect(streams[1].logicalHeight, 240);
++  });
++
++  test('rejects malformed stream payloads', () {
++    expect(
++      () => parsePortalStreamPayload('stream\t10\t${_b64('x')}\t1\n'),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'portal-failed')),
++    );
++    expect(
++      () => parsePortalStreamPayload('stream\t10\t${_b64('x')}\t1\t0\t0\t0\t1\t0\t600\t800\t600\n'),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++  });
++
++  test('parses a PNG from capture payload and validates it', () {
++    final png = Uint8List.fromList([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
++    final capture = parsePortalCapturePayload(['64', '48', base64.encode(png)]);
++    expect(capture.width, 64);
++    expect(capture.height, 48);
++    expect(capture.png, png);
++
++    expect(
++      () => parsePortalCapturePayload([
++        '64',
++        '48',
++        base64.encode([1, 2, 3]),
++      ]),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++    expect(
++      () => parsePortalCapturePayload(['64', '48', '@@@']),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++    expect(
++      () => parsePortalCapturePayload(['not-a-width', '48', base64.encode(png)]),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++    expect(
++      () => parsePortalCapturePayload(const []),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++  });
++}
+diff --git a/app/tool/desktop_portal/README.md b/app/tool/desktop_portal/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f33dcd76989b8e2bcbee5ed2447297ffc3b0527
+--- /dev/null
++++ b/app/tool/desktop_portal/README.md
+@@ -0,0 +1,36 @@
++# Wayland portal 辅助进程集成测试
++
++这组脚本测试 `app/linux/desktop_portal_helper.c` 与 `xdg-desktop-portal`
++协议、PipeWire fd 取帧链路。它**不打开真实授权对话框，也不操作当前桌面**：
++所有 D-Bus 调用都在一个私有 session bus 中，由一个 Python 模拟 portal 应答；
++取帧场景使用私有 `XDG_RUNTIME_DIR` 下的 PipeWire 测试源。
++
++## 依赖
++
++- C 编译器与 pkg-config 模块 `gio-2.0`、`gstreamer-1.0`、`gstreamer-app-1.0`
++  （Linux 上对应 `libglib2.0-dev`、`libgstreamer1.0-dev`、
++  `libgstreamer-plugins-base1.0-dev`）。
++- Python 3、`dbus-python`、PyGObject，以及 `dbus-run-session`。
++- 取帧场景额外需要 `pipewire`、`wireplumber`、`pw-dump`、`gst-launch-1.0`
++  和 GStreamer 的 `pipewiresink`/`pipewiresrc` 插件；缺少这些时脚本会打印
++  skip 并仍运行协议状态机测试。
++
++## 运行
++
++```bash
++cd app
++tool/desktop_portal/run.sh
++```
++
++脚本会先把辅助进程编译成临时文件（其中一个用 1 秒授权超时编译用于超时场景），
++然后在独立的 `dbus-run-session` 中依次验证：
++
++- `success`：授权、流元数据、指针/按钮/滚轮/拖动/键盘/文本调用，以及退出时关闭会话；
++- `cancel_once`：用户取消后关闭会话，重新请求授权能建立新会话；
++- `timeout`：授权等待超时后关闭 `Request` 与会话；
++- `close_after_start`：`Session.Closed` 使后续输入返回 `no-session`，不会静默重开；
++- `no_devices` / `no_streams`：授权结果缺少设备或未选择屏幕/窗口时报告失败并关闭会话；
++- `capture`（依赖可用时）：窗口流没有逻辑尺寸时先探测首帧，再生成 PNG。
++
++这不是真实 compositor 的端到端测试；真实 KWin/GNOME 等门户的授权弹窗、
++权限策略、键盘布局/输入法与 HiDPI 行为仍需在对应桌面会话中人工验收。
+diff --git a/app/tool/desktop_portal/integration_test.py b/app/tool/desktop_portal/integration_test.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0208b2349bb64ae45ff7755cbd8eaa18c2dcca26
+--- /dev/null
++++ b/app/tool/desktop_portal/integration_test.py
+@@ -0,0 +1,384 @@
++#!/usr/bin/env python3
++"""Integration checks for the native xdg-desktop-portal helper.
++
++The test runs inside a private D-Bus session (created by run.sh). It starts the
++Python mock portal and the compiled helper, then drives the helper's stdin/stdout
++protocol. It is intentionally opt-in because it needs GStreamer development
++headers, Python dbus-python and, for the capture scenario, PipeWire plus
++WirePlumber. It never opens a real consent dialog and never touches the user's
++desktop.
++"""
++
++import argparse
++import base64
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import time
++
++
++class HelperHarness:
++    def __init__(self, helper, mock_path, scenario, extra_env=None):
++        self.directory = tempfile.mkdtemp(prefix="dsh-portal-test-")
++        self.log_path = os.path.join(self.directory, "calls.log")
++        env = os.environ.copy()
++        env.update({"MOCK_SCENARIO": scenario, "MOCK_LOG": self.log_path})
++        env.update(extra_env or {})
++        self.mock_stderr = open(os.path.join(self.directory, "mock.err"), "w", encoding="utf-8")
++        self.mock = subprocess.Popen(
++            [sys.executable, mock_path],
++            stdin=subprocess.DEVNULL,
++            stdout=subprocess.PIPE,
++            stderr=self.mock_stderr,
++            env=env,
++            text=True,
++            bufsize=1,
++        )
++        ready = self.mock.stdout.readline().strip()
++        if "mock portal ready" not in ready:
++            self._abort("mock portal did not start: " + ready)
++        self.helper_stderr_path = os.path.join(self.directory, "helper.err")
++        self.helper_stderr = open(self.helper_stderr_path, "w", encoding="utf-8")
++        self.helper = subprocess.Popen(
++            [helper],
++            stdin=subprocess.PIPE,
++            stdout=subprocess.PIPE,
++            stderr=self.helper_stderr,
++            text=True,
++            bufsize=1,
++        )
++        self.next_id = 0
++
++    def _abort(self, message):
++        self.close(quit_helper=False)
++        with open(os.path.join(self.directory, "helper.err"), "a", encoding="utf-8") as handle:
++            handle.write(message + "\n")
++        raise AssertionError(message + " (see " + self.directory + ")")
++
++    def command(self, name, *args):
++        self.next_id += 1
++        line = "\t".join([str(self.next_id), name, *[str(arg) for arg in args]])
++        self.helper.stdin.write(line + "\n")
++        self.helper.stdin.flush()
++        response = self.helper.stdout.readline()
++        if not response:
++            detail = ""
++            if os.path.exists(self.helper_stderr_path):
++                with open(self.helper_stderr_path, encoding="utf-8") as handle:
++                    detail = handle.read()
++            raise AssertionError(f"helper exited before answering {name}: {detail[-2000:]}")
++        response = response.rstrip("\n")
++        if not response.startswith(str(self.next_id) + "\t"):
++            raise AssertionError(f"unexpected response id for {name}: {response[:200]}")
++        return response
++
++    def calls(self):
++        if not os.path.exists(self.log_path):
++            return []
++        result = []
++        with open(self.log_path, encoding="utf-8") as handle:
++            for line in handle:
++                line = line.strip()
++                if line:
++                    result.append(json.loads(line))
++        return result
++
++    def close(self, quit_helper=True):
++        if quit_helper and self.helper.poll() is None:
++            try:
++                self.command("QUIT")
++            except Exception:
++                pass
++        if self.helper.poll() is None:
++            try:
++                self.helper.stdin.close()
++            except Exception:
++                pass
++            try:
++                self.helper.wait(timeout=3)
++            except subprocess.TimeoutExpired:
++                self.helper.kill()
++                self.helper.wait(timeout=3)
++        if self.mock.poll() is None:
++            self.mock.terminate()
++            try:
++                self.mock.wait(timeout=3)
++            except subprocess.TimeoutExpired:
++                self.mock.kill()
++                self.mock.wait(timeout=3)
++        if not self.mock_stderr.closed:
++            self.mock_stderr.close()
++        if not self.helper_stderr.closed:
++            self.helper_stderr.close()
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, exc_type, exc, traceback):
++        self.close()
++        return False
++
++
++def decode_ok(response):
++    fields = response.split("\t")
++    if fields[1] != "OK":
++        raise AssertionError("expected OK: " + response[:300])
++    if len(fields) < 3:
++        return ""
++    return base64.b64decode(fields[2]).decode("utf-8")
++
++
++def decode_error(response):
++    fields = response.split("\t")
++    if fields[1] != "ERR" or len(fields) < 4:
++        raise AssertionError("expected ERR: " + response[:300])
++    return fields[2], base64.b64decode(fields[3]).decode("utf-8")
++
++
++def status(harness):
++    payload = decode_ok(harness.command("STATUS"))
++    values = {}
++    for line in payload.splitlines():
++        if "=" in line:
++            key, value = line.split("=", 1)
++            values[key] = value
++    if "note" in values:
++        values["note_text"] = base64.b64decode(values["note"]).decode("utf-8")
++    return values
++
++
++def authorize(harness):
++    payload = decode_ok(harness.command("AUTHORIZE"))
++    streams = []
++    for line in payload.splitlines():
++        fields = line.split("\t")
++        if fields and fields[0] == "stream":
++            if len(fields) < 12:
++                raise AssertionError("short stream line: " + line)
++            streams.append(
++                {
++                    "node": int(fields[1]),
++                    "id": base64.b64decode(fields[2]).decode("utf-8"),
++                    "source_type": int(fields[3]),
++                    "has_position": fields[4] == "1",
++                    "position_x": int(fields[5]),
++                    "position_y": int(fields[6]),
++                    "has_size": fields[7] == "1",
++                    "logical_width": int(fields[8]),
++                    "logical_height": int(fields[9]),
++                    "pixel_width": int(fields[10]),
++                    "pixel_height": int(fields[11]),
++                }
++            )
++    return streams
++
++
++def expect_error(harness, name, expected_code, *args):
++    code, message = decode_error(harness.command(name, *args))
++    if code != expected_code:
++        raise AssertionError(f"{name}: expected {expected_code}, got {code}: {message}")
++    return message
++
++
++def events(harness, name):
++    return [call for call in harness.calls() if call.get("event") == name]
++
++
++def wait_for_event(harness, name, timeout=3):
++    deadline = time.time() + timeout
++    while time.time() < deadline:
++        found = events(harness, name)
++        if found:
++            return found
++        time.sleep(0.05)
++    raise AssertionError(f"timed out waiting for mock portal event {name}")
++
++
++def scenario_success(harness):
++    initial = status(harness)
++    assert initial["portal"] == "1" and initial["usable"] == "1", initial
++    assert initial["session"] == "0" and initial["input"] == "0" and initial["screen"] == "0", initial
++    streams = authorize(harness)
++    assert len(streams) == 1 and streams[0]["node"] == 10, streams
++    assert streams[0]["source_type"] == 1 and streams[0]["logical_width"] == 640, streams[0]
++    active = status(harness)
++    assert active["session"] == "1" and active["input"] == "1" and active["screen"] == "1", active
++
++    # All input commands must be accepted once the portal is active.
++    assert harness.command("POINTER", 10, 11, 12).split("\t")[1] == "OK"
++    assert harness.command("CLICK", 10, 100, 120, 272, 1).split("\t")[1] == "OK"
++    assert harness.command("HOLD", 10, 130, 140, 273, 100).split("\t")[1] == "OK"
++    assert harness.command("SCROLL", 10, 150, 160, 0, -2).split("\t")[1] == "OK"
++    assert harness.command("DRAG", 10, 100, 100, 200, 200, 100).split("\t")[1] == "OK"
++    assert harness.command("KEY", 99, 2, 65507, 65505).split("\t")[1] == "OK"
++    assert harness.command("TYPE", base64.b64encode(b"hello\n").decode()).split("\t")[1] == "OK"
++    assert harness.command("QUIT").split("\t")[1] == "OK"
++
++    calls = harness.calls()
++    assert events(harness, "CreateSession"), "CreateSession was not called"
++    create = events(harness, "CreateSession")[0]
++    assert "handle_token" in create["options"] and "session_handle_token" in create["options"], create
++    devices = events(harness, "SelectDevices")[0]["options"]
++    assert devices["types"] == "3", devices
++    sources = events(harness, "SelectSources")[0]["options"]
++    assert sources["types"] == "3" and sources["multiple"] == "1" and sources["cursor_mode"] == "2", sources
++    starts = events(harness, "Start")
++    assert len(starts) == 1 and starts[0]["parent"] == "", starts
++
++    motion = events(harness, "NotifyPointerMotionAbsolute")
++    assert any(call["stream"] == 10 and call["x"] == 100.0 and call["y"] == 120.0 for call in motion)
++    assert any(call["x"] == 200.0 and call["y"] == 200.0 for call in motion)
++    assert any(call["stream"] == 10 and call["x"] == 11.0 and call["y"] == 12.0 for call in motion)
++    button_272 = [call for call in events(harness, "NotifyPointerButton") if call["button"] == 272]
++    assert [call["state"] for call in button_272] == [1, 0, 1, 0], button_272
++    button_273 = [call for call in events(harness, "NotifyPointerButton") if call["button"] == 273]
++    assert [call["state"] for call in button_273] == [1, 0], button_273
++    scrolls = events(harness, "NotifyPointerAxisDiscrete")
++    assert scrolls and scrolls[0]["axis"] == 0 and scrolls[0]["steps"] == -2, scrolls
++    keysyms = [(call["keysym"], call["state"]) for call in events(harness, "NotifyKeyboardKeysym")]
++    expected_keys = [
++        (65507, 1),
++        (65505, 1),
++        (99, 1),
++        (99, 0),
++        (65505, 0),
++        (65507, 0),
++    ]
++    for character in "hello":
++        expected_keys.extend([(ord(character), 1), (ord(character), 0)])
++    expected_keys.extend([(65293, 1), (65293, 0)])
++    assert keysyms == expected_keys, keysyms
++    wait_for_event(harness, "session_close")
++    assert any(call.get("event") == "request_response" for call in calls)
++    print("ok: portal success flow, stream metadata and portal input calls")
++
++
++def scenario_cancel_once(harness):
++    assert status(harness)["session"] == "0"
++    code, message = decode_error(harness.command("AUTHORIZE"))
++    assert code == "portal-cancelled" and "取消" in message, (code, message)
++    assert status(harness)["session"] == "0"
++    streams = authorize(harness)
++    assert streams and streams[0]["node"] == 10
++    assert status(harness)["session"] == "1"
++    assert harness.command("CLICK", 10, 10, 10, 272, 1).split("\t")[1] == "OK"
++    harness.command("QUIT")
++    wait_for_event(harness, "session_close")
++    assert len(events(harness, "CreateSession")) == 2, "second authorization did not create a new session"
++    assert len(events(harness, "Start")) == 2
++    assert len(events(harness, "session_close")) >= 2, events(harness, "session_close")
++    print("ok: cancelled consent closes the session and can be requested again")
++
++
++def scenario_timeout(harness):
++    code, message = decode_error(harness.command("AUTHORIZE"))
++    assert code == "portal-timeout" and "超时" in message, (code, message)
++    current = status(harness)
++    assert current["session"] == "0", current
++    harness.command("QUIT")
++    wait_for_event(harness, "request_close")
++    wait_for_event(harness, "session_close")
++    print("ok: authorization timeout closes the request and session")
++
++
++def scenario_close_after_start(harness):
++    authorize(harness)
++    time.sleep(0.8)
++    current = status(harness)
++    assert current["session"] == "0", current
++    assert "关闭" in current.get("note_text", ""), current
++    code, message = decode_error(harness.command("CLICK", 10, 10, 10, 272, 1))
++    assert code == "no-session", (code, message)
++    harness.command("QUIT")
++    wait_for_event(harness, "session_closed_signal")
++    print("ok: Session.Closed invalidates input and requires explicit reauthorization")
++
++
++def scenario_no_devices(harness):
++    code, message = decode_error(harness.command("AUTHORIZE"))
++    assert code == "portal-failed" and "键盘和指针" in message, (code, message)
++    assert status(harness)["session"] == "0"
++    harness.command("QUIT")
++    wait_for_event(harness, "session_close")
++    print("ok: missing input devices are rejected and the session is closed")
++
++
++def scenario_no_streams(harness):
++    code, message = decode_error(harness.command("AUTHORIZE"))
++    assert code == "portal-failed" and "屏幕或窗口" in message, (code, message)
++    assert status(harness)["session"] == "0"
++    harness.command("QUIT")
++    wait_for_event(harness, "session_close")
++    print("ok: empty screen/window selection is rejected and the session is closed")
++
++
++def scenario_capture(harness, stream_node):
++    streams = authorize(harness)
++    assert len(streams) == 1 and streams[0]["node"] == stream_node, streams
++    assert streams[0]["source_type"] == 2, streams[0]
++    # A window stream has no logical size in the mock; the helper probes it.
++    assert streams[0]["has_size"] is True and streams[0]["logical_width"] == 64, streams[0]
++    response = harness.command("CAPTURE", stream_node)
++    fields = response.split("\t")
++    assert fields[1] == "OK" and len(fields) >= 5, response[:200]
++    width, height = int(fields[2]), int(fields[3])
++    png = base64.b64decode(fields[4])
++    assert width == 64 and height == 48, (width, height)
++    assert png.startswith(b"\x89PNG\r\n\x1a\n"), png[:8]
++    harness.command("QUIT")
++    wait_for_event(harness, "session_close")
++    assert len(events(harness, "OpenPipeWireRemote")) >= 2, events(harness, "OpenPipeWireRemote")
++    print("ok: PipeWire fd capture produced a PNG frame")
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--helper", required=True)
++    parser.add_argument("--helper-timeout", required=True)
++    parser.add_argument("--mock", required=True)
++    parser.add_argument("scenario", choices=["success", "cancel_once", "timeout", "close_after_start", "no_devices", "no_streams", "capture"])
++    parser.add_argument("--pipewire-socket", default="")
++    parser.add_argument("--stream-node", type=int, default=0)
++    args = parser.parse_args()
++
++    extra_env = {}
++    helper = args.helper
++    if args.scenario == "capture":
++        assert args.pipewire_socket and args.stream_node, "capture needs a PipeWire socket and node"
++        extra_env["MOCK_PIPEWIRE_SOCKET"] = args.pipewire_socket
++        extra_env["MOCK_STREAM_NODE"] = str(args.stream_node)
++        extra_env["MOCK_SCENARIO"] = "window"
++        scenario = "window"
++    elif args.scenario == "close_after_start":
++        scenario = "close_after_start"
++    else:
++        scenario = args.scenario
++    if args.scenario == "timeout":
++        helper = args.helper_timeout
++    if args.scenario == "no_devices":
++        scenario = "no_devices"
++    elif args.scenario == "no_streams":
++        scenario = "no_streams"
++
++    with HelperHarness(helper, args.mock, scenario, extra_env) as harness:
++        assert harness.command("PING").split("\t")[1] == "OK"
++        if args.scenario == "success":
++            scenario_success(harness)
++        elif args.scenario == "cancel_once":
++            scenario_cancel_once(harness)
++        elif args.scenario == "timeout":
++            scenario_timeout(harness)
++        elif args.scenario == "close_after_start":
++            scenario_close_after_start(harness)
++        elif args.scenario == "no_devices":
++            scenario_no_devices(harness)
++        elif args.scenario == "no_streams":
++            scenario_no_streams(harness)
++        elif args.scenario == "capture":
++            scenario_capture(harness, args.stream_node)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/app/tool/desktop_portal/mock_portal.py b/app/tool/desktop_portal/mock_portal.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca2eae07522ceee5f8f17af4e2e1b475011ba1be
+--- /dev/null
++++ b/app/tool/desktop_portal/mock_portal.py
+@@ -0,0 +1,315 @@
++#!/usr/bin/env python3
++"""Minimal org.freedesktop.portal mock for exercising desktop_portal_helper.
++
++This is a test double, not a compositor implementation. It records method calls
++to a log file and implements the RemoteDesktop/ScreenCast request flow so the
++helper's consent, cancellation, closed-session and input paths can be tested
++without a real portal dialog.
++"""
++import json
++import os
++import socket
++import sys
++import time
++
++import dbus
++import dbus.mainloop.glib
++import dbus.service
++from gi.repository import GLib
++
++SCENARIO = os.environ.get("MOCK_SCENARIO", "success")
++LOG_PATH = os.environ.get("MOCK_LOG", "/tmp/mock_portal_calls.log")
++PIPEWIRE_SOCKET = os.environ.get("MOCK_PIPEWIRE_SOCKET", "")
++START_DELAY_MS = int(os.environ.get("MOCK_START_DELAY_MS", "60"))
++STREAM_NODE = int(os.environ.get("MOCK_STREAM_NODE", "10"))
++
++request_counter = 0
++sessions = {}
++started = set()
++cancel_once_used = False
++
++
++def log(event, **fields):
++    fields["t"] = time.time()
++    fields["event"] = event
++    with open(LOG_PATH, "a", encoding="utf-8") as handle:
++        handle.write(json.dumps(fields, ensure_ascii=False) + "\n")
++
++
++def sender_component(sender):
++    return str(sender).lstrip(":").replace(".", "_")
++
++
++def token_of(options, key, prefix):
++    global request_counter
++    token = options.get(key)
++    if token is None:
++        request_counter += 1
++        token = f"{prefix}_{request_counter}"
++    return str(token)
++
++
++def object_path(kind, sender, token):
++    return f"/org/freedesktop/portal/desktop/{kind}/{sender_component(sender)}/{token}"
++
++
++class MockRequest(dbus.service.Object):
++    def __init__(self, bus, path, response_code, results, delay_ms=60, close_callback=None):
++        super().__init__(bus, path)
++        self.path = path
++        self.closed = False
++        self.source = None
++        self.close_callback = close_callback
++        self.delay_ms = delay_ms
++        self.response_code = response_code
++        self.results = results
++        self.source = GLib.timeout_add(delay_ms, self._respond)
++
++    def _respond(self):
++        self.source = None
++        if self.closed:
++            return GLib.SOURCE_REMOVE
++        log("request_response", path=self.path, response=self.response_code)
++        self.Response(self.response_code, self.results)
++        return GLib.SOURCE_REMOVE
++
++    @dbus.service.signal("org.freedesktop.portal.Request", signature="ua{sv}")
++    def Response(self, response, results):
++        pass
++
++    @dbus.service.method("org.freedesktop.portal.Request", in_signature="", out_signature="")
++    def Close(self):
++        self.closed = True
++        if self.source is not None:
++            GLib.source_remove(self.source)
++            self.source = None
++        log("request_close", path=self.path)
++        if self.close_callback is not None:
++            self.close_callback()
++
++
++class MockSession(dbus.service.Object):
++    def __init__(self, bus, path, sender):
++        super().__init__(bus, path)
++        self.path = path
++        self.sender = sender
++        self.active = True
++        sessions[path] = self
++
++    @dbus.service.method("org.freedesktop.portal.Session", in_signature="", out_signature="")
++    def Close(self):
++        log("session_close", path=self.path)
++        self.emit_closed()
++
++    @dbus.service.signal("org.freedesktop.portal.Session", signature="")
++    def Closed(self):
++        pass
++
++    def emit_closed(self):
++        if not self.active:
++            return
++        self.active = False
++        sessions.pop(self.path, None)
++        started.discard(self.path)
++        log("session_closed_signal", path=self.path)
++        self.Closed()
++
++
++class MockPortal(dbus.service.Object):
++    def __init__(self, bus):
++        super().__init__(bus, "/org/freedesktop/portal/desktop")
++
++    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
++    def Get(self, interface, prop):
++        if interface == "org.freedesktop.portal.RemoteDesktop":
++            values = {"AvailableDeviceTypes": dbus.UInt32(7), "version": dbus.UInt32(2)}
++        elif interface == "org.freedesktop.portal.ScreenCast":
++            values = {
++                "AvailableSourceTypes": dbus.UInt32(3),
++                "AvailableCursorModes": dbus.UInt32(7),
++                "version": dbus.UInt32(5),
++            }
++        else:
++            raise dbus.exceptions.DBusException(
++                f"Unknown interface {interface}", name="org.freedesktop.DBus.Error.UnknownInterface"
++            )
++        if prop not in values:
++            raise dbus.exceptions.DBusException(
++                f"Unknown property {prop}", name="org.freedesktop.DBus.Error.UnknownProperty"
++            )
++        return values[prop]
++
++    def _new_request(self, sender, options, response_code=0, results=None, delay_ms=60, close_callback=None):
++        token = token_of(options, "handle_token", "req")
++        path = object_path("request", sender, token)
++        request = MockRequest(
++            self.connection,
++            path,
++            response_code,
++            dbus.Dictionary(results or {}, signature="sv"),
++            delay_ms,
++            close_callback,
++        )
++        return request.path, request
++
++    @dbus.service.method("org.freedesktop.portal.RemoteDesktop", in_signature="a{sv}", out_signature="o",
++                         sender_keyword="sender")
++    def CreateSession(self, options, sender=None):
++        log("CreateSession", sender=str(sender), options={str(k): str(v) for k, v in options.items()})
++        token = token_of(options, "session_handle_token", "session")
++        path = object_path("session", sender, token)
++        session = MockSession(self.connection, path, sender)
++        results = {"session_handle": dbus.String(path)}
++        req_path, _ = self._new_request(sender, options, results=results, delay_ms=20)
++        return dbus.ObjectPath(req_path)
++
++    @dbus.service.method("org.freedesktop.portal.RemoteDesktop", in_signature="oa{sv}", out_signature="o",
++                         sender_keyword="sender")
++    def SelectDevices(self, session_handle, options, sender=None):
++        log("SelectDevices", session=str(session_handle), options={str(k): str(v) for k, v in options.items()})
++        if str(session_handle) not in sessions:
++            raise dbus.exceptions.DBusException("Invalid session", name="org.freedesktop.DBus.Error.AccessDenied")
++        # The frontend spec calls this option "types"; KDE rejects a missing
++        # value without showing a dialog, so the mock enforces the same key.
++        types = int(options.get("types", 0))
++        if types == 0:
++            log("select_devices_no_types")
++            code = 2
++        else:
++            code = 1 if SCENARIO == "cancel_devices" else 0
++        req_path, _ = self._new_request(sender, options, response_code=code, delay_ms=20)
++        return dbus.ObjectPath(req_path)
++
++    @dbus.service.method("org.freedesktop.portal.ScreenCast", in_signature="oa{sv}", out_signature="o",
++                         sender_keyword="sender")
++    def SelectSources(self, session_handle, options, sender=None):
++        log("SelectSources", session=str(session_handle), options={str(k): str(v) for k, v in options.items()})
++        if str(session_handle) not in sessions:
++            raise dbus.exceptions.DBusException("Invalid session", name="org.freedesktop.DBus.Error.AccessDenied")
++        req_path, _ = self._new_request(sender, options, delay_ms=20)
++        return dbus.ObjectPath(req_path)
++
++    @dbus.service.method("org.freedesktop.portal.RemoteDesktop", in_signature="osa{sv}", out_signature="o",
++                         sender_keyword="sender")
++    def Start(self, session_handle, parent_window, options, sender=None):
++        log("Start", session=str(session_handle), parent=str(parent_window))
++        if str(session_handle) not in sessions:
++            raise dbus.exceptions.DBusException("Invalid session", name="org.freedesktop.DBus.Error.AccessDenied")
++        if str(session_handle) in started:
++            raise dbus.exceptions.DBusException("Session already started",
++                                                name="org.freedesktop.DBus.Error.Failed")
++        started.add(str(session_handle))
++        global cancel_once_used
++        code = 0
++        if SCENARIO == "cancel_start":
++            code = 1
++        elif SCENARIO == "cancel_once" and not cancel_once_used:
++            code = 1
++            cancel_once_used = True
++        elif SCENARIO == "fail_start":
++            code = 2
++        results = {}
++        if code == 0:
++            if SCENARIO == "no_devices":
++                results["devices"] = dbus.UInt32(1)
++            elif SCENARIO != "no_devices_field":
++                results["devices"] = dbus.UInt32(3)
++            if SCENARIO == "no_streams":
++                results["streams"] = dbus.Array([], signature="(ua{sv})")
++            elif SCENARIO != "no_streams_field":
++                props = dbus.Dictionary(
++                    {
++                        "id": dbus.String("mock-window" if SCENARIO == "window" else "mock-monitor"),
++                        "source_type": dbus.UInt32(2 if SCENARIO == "window" else 1),
++                    },
++                    signature="sv",
++                )
++                if SCENARIO != "window":
++                    props["size"] = dbus.Struct((dbus.Int32(640), dbus.Int32(480)), signature="ii")
++                    props["position"] = dbus.Struct((dbus.Int32(0), dbus.Int32(0)), signature="ii")
++                stream = dbus.Struct((dbus.UInt32(STREAM_NODE), props), signature="ua{sv}")
++                results["streams"] = dbus.Array([stream], signature="(ua{sv})")
++        req_path, _ = self._new_request(
++            sender,
++            options,
++            response_code=code,
++            results=results,
++            delay_ms=2500 if SCENARIO == "timeout" else START_DELAY_MS,
++            close_callback=(lambda: None),
++        )
++        if SCENARIO == "close_after_start" and code == 0:
++            GLib.timeout_add(300, self._close_session, str(session_handle))
++        return dbus.ObjectPath(req_path)
++
++    def _close_session(self, path):
++        session = sessions.get(path)
++        if session is not None:
++            session.emit_closed()
++        return GLib.SOURCE_REMOVE
++
++    @dbus.service.method("org.freedesktop.portal.RemoteDesktop", in_signature="oa{sv}udd",
++                         out_signature="", sender_keyword="sender")
++    def NotifyPointerMotionAbsolute(self, session_handle, options, stream, x, y, sender=None):
++        self._notify("NotifyPointerMotionAbsolute", session_handle, sender,
++                     stream=int(stream), x=float(x), y=float(y))
++
++    @dbus.service.method("org.freedesktop.portal.RemoteDesktop", in_signature="oa{sv}iu",
++                         out_signature="", sender_keyword="sender")
++    def NotifyPointerButton(self, session_handle, options, button, state, sender=None):
++        self._notify("NotifyPointerButton", session_handle, sender,
++                     button=int(button), state=int(state))
++
++    @dbus.service.method("org.freedesktop.portal.RemoteDesktop", in_signature="oa{sv}ui",
++                         out_signature="", sender_keyword="sender")
++    def NotifyPointerAxisDiscrete(self, session_handle, options, axis, steps, sender=None):
++        self._notify("NotifyPointerAxisDiscrete", session_handle, sender,
++                     axis=int(axis), steps=int(steps))
++
++    @dbus.service.method("org.freedesktop.portal.RemoteDesktop", in_signature="oa{sv}iu",
++                         out_signature="", sender_keyword="sender")
++    def NotifyKeyboardKeysym(self, session_handle, options, keysym, state, sender=None):
++        self._notify("NotifyKeyboardKeysym", session_handle, sender,
++                     keysym=int(keysym), state=int(state))
++
++    def _notify(self, name, session_handle, sender, **fields):
++        session = sessions.get(str(session_handle))
++        log(name, session=str(session_handle), **fields)
++        if session is None or not session.active:
++            raise dbus.exceptions.DBusException("Invalid session",
++                                                name="org.freedesktop.DBus.Error.AccessDenied")
++
++    @dbus.service.method("org.freedesktop.portal.ScreenCast", in_signature="oa{sv}", out_signature="h",
++                         sender_keyword="sender")
++    def OpenPipeWireRemote(self, session_handle, options, sender=None):
++        log("OpenPipeWireRemote", session=str(session_handle))
++        if not PIPEWIRE_SOCKET:
++            raise dbus.exceptions.DBusException(
++                "Mock portal has no PipeWire socket", name="org.freedesktop.DBus.Error.Failed"
++            )
++        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++        try:
++            sock.connect(PIPEWIRE_SOCKET)
++        except OSError as error:
++            sock.close()
++            raise dbus.exceptions.DBusException(
++                f"Mock PipeWire connect failed: {error}", name="org.freedesktop.DBus.Error.Failed"
++            )
++        fd = dbus.types.UnixFd(sock.fileno())
++        # dbus-python duplicates the fd for the message.
++        sock.close()
++        return fd
++
++
++def main():
++    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
++    bus = dbus.SessionBus()
++    name = dbus.service.BusName("org.freedesktop.portal.Desktop", bus, allow_replacement=True,
++                                replace_existing=True, do_not_queue=True)
++    portal = MockPortal(bus)
++    log("mock_started", scenario=SCENARIO)
++    print(f"mock portal ready ({SCENARIO})", flush=True)
++    GLib.MainLoop().run()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/app/tool/desktop_portal/run.sh b/app/tool/desktop_portal/run.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..a1772dc8c76a22e90cb1a3fee20817728daf80c4
+--- /dev/null
++++ b/app/tool/desktop_portal/run.sh
+@@ -0,0 +1,133 @@
++#!/usr/bin/env bash
++# Opt-in integration checks for the Wayland xdg-desktop-portal helper.
++#
++# Needs: a C compiler, pkg-config modules gio-2.0/gstreamer-1.0/gstreamer-app-1.0,
++# Python 3 with dbus-python and PyGObject, and dbus-run-session. The capture
++# scenario also needs pipewire, wireplumber, pw-dump, gst-launch-1.0 and the
++# GStreamer pipewiresink/pipewiresrc plugins; it is skipped when they are absent.
++#
++# Everything runs in a private D-Bus session and a private PipeWire runtime
++# directory. No real consent dialog is opened and the user's desktop session is
++# not touched. The mock portal only implements the RemoteDesktop/ScreenCast
++# protocol needed by the helper.
++set -euo pipefail
++
++HERE=$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++APP=$(CDPATH= cd "$HERE/../.." && pwd)
++SOURCE="$APP/linux/desktop_portal_helper.c"
++MOCK="$HERE/mock_portal.py"
++TEST="$HERE/integration_test.py"
++CC=${CC:-cc}
++
++for cmd in "$CC" pkg-config python3 dbus-run-session; do
++  command -v "$cmd" >/dev/null 2>&1 || {
++    echo "desktop_portal integration test: missing command: $cmd" >&2
++    exit 2
++  }
++done
++for module in gio-2.0 gstreamer-1.0 gstreamer-app-1.0; do
++  pkg-config --exists "$module" || {
++    echo "desktop_portal integration test: missing pkg-config module: $module" >&2
++    exit 2
++  }
++done
++python3 -c 'import dbus, gi' 2>/dev/null || {
++  echo "desktop_portal integration test: python3 needs dbus-python and PyGObject" >&2
++  exit 2
++}
++
++TMP=$(mktemp -d "${TMPDIR:-/tmp}/dsh-portal-integration.XXXXXX")
++PIPEWIRE_PID=""
++WIREPLUMBER_PID=""
++PROVIDER_PID=""
++cleanup() {
++  [[ -n $PROVIDER_PID ]] && kill "$PROVIDER_PID" 2>/dev/null || true
++  [[ -n $WIREPLUMBER_PID ]] && kill "$WIREPLUMBER_PID" 2>/dev/null || true
++  [[ -n $PIPEWIRE_PID ]] && kill "$PIPEWIRE_PID" 2>/dev/null || true
++  wait 2>/dev/null || true
++  rm -rf "$TMP"
++}
++trap cleanup EXIT
++
++CFLAGS=$(pkg-config --cflags gio-2.0 gstreamer-1.0 gstreamer-app-1.0)
++LIBS=$(pkg-config --libs gio-2.0 gstreamer-1.0 gstreamer-app-1.0)
++# The timeout variant makes the 180-second consent wait testable in one second.
++"$CC" -Wall -Wextra -Werror -O2 $CFLAGS -o "$TMP/helper" "$SOURCE" $LIBS
++"$CC" -Wall -Wextra -Werror -O2 -DDESKTOP_PORTAL_TIMEOUT_SECONDS=1 $CFLAGS -o "$TMP/helper-timeout" "$SOURCE" $LIBS
++
++RUNTIME="$TMP/runtime"
++mkdir -m 700 "$RUNTIME"
++NODE=""
++PIPEWIRE_SOCKET=""
++CONFIG=""
++for candidate in /usr/share/pipewire/pipewire.conf /etc/pipewire/pipewire.conf; do
++  [[ -f $candidate ]] && CONFIG=$candidate && break
++done
++if [[ -n $CONFIG ]] && command -v pipewire >/dev/null && command -v wireplumber >/dev/null &&
++  command -v gst-launch-1.0 >/dev/null && command -v pw-dump >/dev/null; then
++  cp "$CONFIG" "$TMP/pipewire.conf"
++  python3 - "$TMP/pipewire.conf" <<'PY'
++import sys
++from pathlib import Path
++path = Path(sys.argv[1])
++text = path.read_text()
++text = text.replace("    #videotestsrc   = videotestsrc/libspa-videotestsrc", "    videotestsrc   = videotestsrc/libspa-videotestsrc")
++needle = "context.objects = [\n"
++insert = "context.objects = [\n    { factory = spa-node-factory args = { factory.name = videotestsrc node.name = dsh-portal-test-source node.description = dsh-portal-test-source } }\n"
++if needle in text and insert not in text:
++    text = text.replace(needle, insert, 1)
++path.write_text(text)
++PY
++  env XDG_RUNTIME_DIR="$RUNTIME" pipewire -c "$TMP/pipewire.conf" >"$TMP/pipewire.out" 2>"$TMP/pipewire.err" &
++  PIPEWIRE_PID=$!
++  sleep 0.7
++  env XDG_RUNTIME_DIR="$RUNTIME" wireplumber >"$TMP/wireplumber.out" 2>"$TMP/wireplumber.err" &
++  WIREPLUMBER_PID=$!
++  sleep 0.7
++  env XDG_RUNTIME_DIR="$RUNTIME" gst-launch-1.0 -q videotestsrc is-live=true \
++    ! video/x-raw,format=RGBA,width=64,height=48,framerate=30/1 \
++    ! pipewiresink mode=provide client-name=dsh-portal-test >"$TMP/provider.out" 2>"$TMP/provider.err" &
++  PROVIDER_PID=$!
++  for _ in $(seq 1 30); do
++    NODE=$(env XDG_RUNTIME_DIR="$RUNTIME" pw-dump 2>/dev/null | python3 -c '
++import json, sys
++try:
++    dump = json.load(sys.stdin)
++except Exception:
++    sys.exit(0)
++for item in dump:
++    if item.get("type") == "PipeWire:Interface:Node":
++        props = item.get("info", {}).get("props", {})
++        if props.get("node.name") == "dsh-portal-test":
++            print(item["id"])
++            break
++' || true)
++    [[ -n $NODE ]] && break
++    sleep 0.2
++  done
++  if [[ -n $NODE && -S $RUNTIME/pipewire-0 ]]; then
++    PIPEWIRE_SOCKET="$RUNTIME/pipewire-0"
++  else
++    echo "desktop_portal integration test: PipeWire test source unavailable; skipping capture scenario" >&2
++  fi
++else
++  echo "desktop_portal integration test: pipewire/wireplumber/gst-launch/pw-dump unavailable; skipping capture scenario" >&2
++fi
++
++run_scenario() {
++  local scenario=$1
++  shift
++  echo "== $scenario"
++  timeout 90 dbus-run-session -- env "XDG_RUNTIME_DIR=$RUNTIME" python3 "$TEST" \
++    --helper "$TMP/helper" --helper-timeout "$TMP/helper-timeout" --mock "$MOCK" "$scenario" "$@"
++}
++
++run_scenario success
++run_scenario cancel_once
++run_scenario timeout
++run_scenario close_after_start
++run_scenario no_devices
++run_scenario no_streams
++if [[ -n $PIPEWIRE_SOCKET && -n $NODE ]]; then
++  run_scenario capture --pipewire-socket "$PIPEWIRE_SOCKET" --stream-node "$NODE"
++fi
+diff --git a/docs/design/desktop.md b/docs/design/desktop.md
+index a6273a218fd352c58b538ecb6d9d654497367399..e4467066aef511bbb8b960dc75382a0859b4d89d 100644
+--- a/docs/design/desktop.md
++++ b/docs/design/desktop.md
+@@ -180,13 +180,18 @@ Linux 桌面端与 Windows 共用 `app/lib/desktop/`、独立 Agent 主机和 No
+ 
+ 桌面版把系统级键鼠与屏幕观察暴露给 Agent，工具清单固定为 `permissions`、`windows`、`screen`、`tap`、`type`、`key`、`scroll`、`drag`。应用启动时在回环地址上启动桥，并把端点与随机令牌写入 `$DSH_HOME/dsh-go/desktop.json`（未设置 `DSH_HOME` 时为 `~/.dsh/dsh-go/desktop.json`，目录 0700、文件 0600）；agent-host 始终向会话挂载名为 `desktop` 的 stdio MCP 服务，每次调用重新读取发现文件，因此应用晚启动或重启后无需重开会话，应用关闭时工具列表保持不变，调用会提示先启动桌面端。令牌只放在 `Authorization` 头中，不写入命令行、日志或工具列表；转发端只接受 `http://127.0.0.1:<port>/call`，拒绝重定向、查询参数和凭据。
+ 
+-**支持范围**：Linux X11 与 XWayland 下的 X11 窗口可用；纯 Wayland 会话（没有 `DISPLAY`）明确返回不支持，原生 Wayland 窗口不受控。macOS 已实现 CoreGraphics / AXUIElement 后端，但尚无真机验证。Windows 目前返回不支持。Linux 的输入经 XTest 注入，窗口与显示器经 EWMH/XRandR 读取，元素树经 AT-SPI 读取；macOS 使用 CGEvent、CGWindowList、AXUIElement 与 `screencapture` 回退。锁屏、登录界面、系统安全桌面和受保护的全屏应用不由桌面控制接管，也不能绕过。
++**支持范围**：Linux X11 会话继续使用 X11/AT-SPI 后端（输入经 XTest，窗口与显示器经 EWMH/XRandR，元素树经 AT-SPI）。Wayland 会话通过 `xdg-desktop-portal` 的 RemoteDesktop + ScreenCast 接口支持纯 Wayland 和原生 Wayland 窗口：用户在系统对话框中授权键盘、指针以及要共享的显示器和/或窗口；portal 只暴露这些流，不提供全局窗口枚举、窗口激活或无障碍元素树。Wayland 会话中优先使用 portal；portal 不可用而会话仍有 X11 `DISPLAY` 时回退到 X11/XWayland 窗口控制，并在权限说明中标出回退原因。没有可用 portal、也没有 `DISPLAY` 的纯 Wayland 会话返回不支持。portal 模式下 XWayland 应用属于选中显示器/窗口的画面，可被截图和按坐标操作，但不会作为独立 X11 窗口出现在 `windows` 中。macOS 已实现 CoreGraphics / AXUIElement 后端，但尚无真机验证。Windows 目前返回不支持。锁屏、登录界面、系统安全桌面和受保护的全屏应用不由桌面控制接管，也不能绕过。
+ 
+-**观察与坐标**：`screen` 返回观察编号 `observation`、编号元素与坐标信息；`image:true` 才附带 PNG 截图，`grid:true` 可叠加网格。`x`/`y` 是本次观察图像的像素坐标，映射到桌面坐标时按 `imageWidth / bounds.width`、`imageHeight / bounds.height` 换算；元素中心和窗口/显示器范围也按同一比例映射。动作必须带当前观察编号，动作后该观察被消耗并返回新观察；观察最多保留 8 个，有元素树时 90 秒过期，只有截图时 30 秒过期。`screen` 未指定目标时优先当前活动窗口，否则主显示器。
++**观察与坐标**：`screen` 返回观察编号 `observation`、编号元素与坐标信息；`image:true` 才附带 PNG 截图，`grid:true` 可叠加网格。`x`/`y` 是本次观察图像的像素坐标，映射到桌面坐标时按 `imageWidth / bounds.width`、`imageHeight / bounds.height` 换算；元素中心和窗口/显示器范围也按同一比例映射。动作必须带当前观察编号，动作后该观察被消耗并返回新观察；观察最多保留 8 个，有元素树时 90 秒过期，只有截图时 30 秒过期。`screen` 未指定目标时优先当前活动窗口，否则主显示器。Wayland portal 没有活动窗口信息：有显示器流时默认主显示器（第一个选中的显示器），只选择了窗口时默认第一个共享窗口；`windows` 只列出用户本次选择共享的窗口。portal 不提供窗口在合成器中的位置，窗口的 `bounds` 由工具虚拟排列（显示器保留 portal 的位置，窗口放在显示器区域下方）；输入按所在流的逻辑坐标换算。窗口流没有逻辑尺寸时用首帧像素尺寸估算，因此 HiDPI/缩放下窗口坐标可能偏差。
+ 
+ **回退链**：`tap` 按 id 时优先执行元素的语义动作（依次尝试 click、press、activate、toggle、open、select），没有可用动作或执行失败才回退到元素中心坐标；`double`、`right`、`long` 直接走对应坐标手势。`type` 按 id 时优先用无障碍接口直接设置文本，不可用才激活窗口、点击输入框、替换焦点文本并键入；不带 `observation` 时输入到当前焦点，因此无法判断焦点是否为密码框，敏感内容应让用户自己输入。已识别的密码框拒绝读值、拒绝 `type`/`setText`，也不会建议不存在的转交工具。`key`、`scroll`、`drag` 需要当前观察；`key` 带观察时先激活该窗口。`scroll` 的 `amount` 会被夹在 1–20，`drag` 的 `duration_ms` 会被夹在 50–5000。
+ 
+-**权限**：`permissions` 查询平台、会话、输入、屏幕录制与辅助功能/元素树状态，`request:true` 才按系统能力发起申请。Linux X11 通常无需授权；Wayland 不支持。macOS 需要「辅助功能」权限（输入事件、AX 元素树与窗口激活）和「屏幕录制」权限（截图）；未授权时仍可查询状态并按提示让用户在系统设置中开启，`screen` 无屏幕录制权限会失败，元素树不可用时自动退回截图加坐标。
++**权限**：`permissions` 查询平台、会话、输入、屏幕录制与辅助功能/元素树状态，`request:true` 才按系统能力发起申请。Linux X11 通常无需授权；Wayland 未授权时输入和屏幕录制都是 `notDetermined`，只有 `permissions(request:true)` 才会打开 portal 授权对话框。用户取消或等待超时返回 `denied`/`notDetermined` 并说明原因；portal 会话被系统关闭后，后续截图与输入返回 `permission-required`，必须再次显式请求授权，不会静默重开。portal 模式没有无障碍元素树（`unsupported`），`activateWindow` 不做任何操作。macOS 需要「辅助功能」权限（输入事件、AX 元素树与窗口激活）和「屏幕录制」权限（截图）；未授权时仍可查询状态并按提示让用户在系统设置中开启，`screen` 无屏幕录制权限会失败，元素树不可用时自动退回截图加坐标。
++
++**Wayland 实现**：`app/linux/desktop_portal_helper.c` 编译为随应用发布的 `desktop_portal_helper`，由 `app/lib/desktop/control/wayland_portal_process.dart` 以行协议启动；`wayland_backend.dart` 负责流布局和桌面接口，`wayland_portal.dart` 保存流/布局模型。辅助进程创建一个 RemoteDesktop 会话：`SelectDevices` 请求 keyboard|pointer，`ScreenCast.SelectSources` 请求 monitor|window、multiple，并优先请求 embedded cursor（门户未提供时回退到 hidden 或 metadata），随后 `Start`。截图使用 `ScreenCast.OpenPipeWireRemote` 返回的 fd 和 GStreamer `pipewiresrc` 取一帧 PNG（`videoconvert`/`pngenc`/`appsink`）；输入直接调用 `NotifyPointerMotionAbsolute`（带流节点）、`NotifyPointerButton`（evdev 按钮码）、`NotifyPointerAxisDiscrete` 和 `NotifyKeyboardKeysym`，不启用 `ConnectToEIS`。每次需要截图都重新打开 PipeWire remote 并只取首帧。
++
++**Wayland 构建与运行依赖**：构建 bundle 需要 `libglib2.0-dev`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev`（供 GIO 与 GStreamer 的编译头文件和 pkg-config 模块）；运行时需要 GStreamer 运行库及 `pipewiresrc`、`videoconvert`、`pngenc`、`appsink` 插件（Ubuntu 对应 `gstreamer1.0-pipewire`、`gstreamer1.0-plugins-base`、`gstreamer1.0-plugins-good` 等），以及提供 RemoteDesktop/ScreenCast 的 portal 后端。AppImage 不内带这些系统运行库，需要宿主安装；官方 `tooling/build-desktop-linux.sh` 会检查编译依赖并把辅助进程放进包内。CMake 在缺少 GStreamer/GIO 开发依赖时仍可构建仅 X11 的应用（不生成辅助进程）；运行时缺少插件或 portal 不会静默成功：纯 Wayland 返回不支持，有 `DISPLAY` 时回退 X11 并在权限说明中注明。
++
+ 
+ **已知限制**：
+ 
+@@ -195,3 +200,5 @@ Linux 桌面端与 Windows 共用 `app/lib/desktop/`、独立 Agent 主机和 No
+ - 跨应用激活依赖窗口管理器（Linux 的 EWMH 激活、macOS 的 AXRaise/AXFrontmost），部分应用或窗口管理器会拒绝激活；无法激活时动作可能落到原焦点。
+ - 多显示器与缩放：坐标按观察图像尺寸映射，Linux 目前只在单显示器环境实机验证，多显示器的主屏标注与跨屏坐标尚未实机验证；macOS 的 Retina 缩放按 CGDisplay 像素尺寸与 AX 点数换算，同样缺少真机验证。
+ - GTK 滑块等控件的无障碍 Value/动作语义有限，可能需要按坐标拖动；无障碍树只覆盖观察范围内的可见元素，扫描有节点数、深度和时限上限，超出时会标注已截断。
++- Wayland portal 只覆盖用户本次授权选择的屏幕/窗口；不能枚举、激活或读取其他窗口，也没有元素树。窗口的虚拟位置和未知尺寸估算见上。键盘输入发往合成器当前焦点（工具不能强制激活目标窗口），键盘布局、IME/输入法文本、修饰键与滚动方向依赖合成器和 portal 实现；当前未接入 EIS。
++- Wayland 的验证边界：辅助进程的 D-Bus 状态机（授权、取消、超时、会话关闭、输入调用）和 PipeWire/GStreamer 首帧路径已用模拟 portal 与私有 PipeWire 测试（`app/tool/desktop_portal/run.sh`，需要开发依赖与 Python dbus，属于可选集成测试）。已在 KDE Plasma Wayland（KWin）上通过真实门户完成授权和 1920×1080 屏幕首帧抓取；真实桌面上的键盘/鼠标输入行为、窗口流、多显示器/HiDPI、GNOME/其他门户实现尚未完成实机验收。macOS 同样缺少真机验证。
+diff --git a/runtime/agent-host/README.md b/runtime/agent-host/README.md
+index f2a08e540da0dacfce6318a6995e73d30dda838d..fd76a736b1f51e39bd943b3e788cecac06e9b060 100644
+--- a/runtime/agent-host/README.md
++++ b/runtime/agent-host/README.md
+@@ -94,7 +94,10 @@ DSH Go 桌面端。转发脚本每次调用重新读取
+ 读取不到发现文件时返回「DSH Go 桌面端未运行或桌面控制尚未就绪」。
+ 
+ 桌面控制的权限、坐标、回退链和平台限制见
+-[`docs/design/desktop.md`](../../docs/design/desktop.md)。
++[`docs/design/desktop.md`](../../docs/design/desktop.md)。Linux X11/XWayland 使用
++XTest/AT-SPI；同会话存在 Wayland portal 时优先通过 `xdg-desktop-portal`
++请求显式授权并只操作用户选择的屏幕/窗口，portal 不可用且存在 `DISPLAY`
++时回退 X11。
+ 
+ ## 后端来源
+ 
+diff --git a/tooling/build-desktop-linux.sh b/tooling/build-desktop-linux.sh
+index 02572fbe2bec5bd861aec41e38d80abe7d6fc653..108fbea55d7156078274487be542a67eb947b85f 100755
+--- a/tooling/build-desktop-linux.sh
++++ b/tooling/build-desktop-linux.sh
+@@ -154,7 +154,7 @@ host_arch=$(uname -m)
+ [[ "$host_os" == Linux && "$host_arch" == x86_64 ]] \
+   || die "Linux x86_64 host required (got ${host_os}/${host_arch})"
+ 
+-required_tools=("$flutter_bin" curl tar sha256sum patchelf ldd)
++required_tools=("$flutter_bin" curl tar sha256sum patchelf ldd cmake ninja pkg-config)
+ if ((want_appimage)); then
+   required_tools+=(mksquashfs)
+ fi
+@@ -162,6 +162,13 @@ for tool in "${required_tools[@]}"; do
+   command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
+ done
+ 
++# The bundled Wayland helper uses xdg-desktop-portal through GIO and reads
++# PipeWire frames through GStreamer. The release bundle must include it so a
++# pure Wayland session works; see the packaging README for runtime packages.
++for module in gio-2.0 gstreamer-1.0 gstreamer-app-1.0; do
++  pkg-config --exists "$module" || die "missing pkg-config module $module (needed for Wayland desktop control)"
++done
++
+ # Clean previous Release output so stale binaries, assets or cross-entry leftovers never leak into the bundle.
+ rm -rf "$RELEASE_DIR"
+ 
+@@ -278,6 +285,7 @@ done
+ 
+ required_files=(
+   "dsh_go"
++  "desktop_portal_helper"
+   "lib/libapp.so"
+   "lib/libflutter_linux_gtk.so"
+   "lib/libsqlite3.so"
+@@ -303,6 +311,7 @@ done
+ 
+ required_execs=(
+   "dsh_go"
++  "desktop_portal_helper"
+   "data/node/node"
+   "install-linux.sh"
+ )
