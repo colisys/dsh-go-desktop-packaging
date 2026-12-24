@@ -4,9 +4,11 @@
 
 ## 文件
 
-- `patches/desktop.patch`：以上游 `v2.3.0` 为基线的桌面键鼠与屏幕控制补丁（二进制安全），仅保留上游尚未包含的增量：`app/lib/desktop/control/` 桌面控制后端与桥、`app/lib/main.dart` 接入、agent-host 的 `desktop` stdio MCP 与文档/测试。Linux/macOS 桌面宿主与打包脚本现由上游提供，不再包含在补丁中。上游后续 tag 若改动相关文件，补丁可能需要适配。
-- `patches/wayland.patch`：在 `patches/desktop.patch` 之上的独立 Linux Wayland 桌面控制补丁，新增 xdg-desktop-portal（RemoteDesktop + ScreenCast）后端、辅助进程 `desktop_portal_helper`、`tooling/build-desktop-linux.sh` 的构建依赖检查与辅助进程打包、文档与测试，并在 portal 不可用时回退到 XWayland/X11。需按顺序在桌面补丁之后应用。
-- `patches/macos-deps-compat.patch`：macOS 第三方依赖（pub-cache）的本地兼容补丁，与 Linux 补丁分开维护，用于本机 Xcode / macOS SDK 较旧时完成构建，不修改上游源码。
+- `patches/v2.3.0/`：适用于上游 `v2.3.0`，根目录的编号补丁按升序应用。
+  - `010`–`020`：桌面控制与 agent-host MCP。
+  - `030`–`050`：桌面启动、AppImage 启动与 Linux Fcitx5 兼容。
+  - `060`–`070`：Wayland portal 桌面控制、辅助进程与打包（可选，两份一起应用）。
+- `patches/v2.3.0/macos/deps-compat.patch`：可选的 macOS 第三方依赖兼容补丁，应用到 pub-cache，不应用到上游源码。
 - `LICENSE` / `NOTICE`：AGPL-3.0 许可与上游归属、品牌素材限制说明。
 
 ## 本机构建方法
@@ -22,14 +24,16 @@
 
    补丁以 `v2.3.0` 为基线；首次可直接使用 `--branch v2.3.0`，上游更新后改用新 tag。
 
-2. 应用补丁（上游更新 tag 后重复此步；若冲突需先 rebase/更新 `patches/desktop.patch`）：
+2. 在干净的上游检出中按编号应用对应版本的补丁：
 
    ```bash
-   git -C dsh-go apply --3way "$PWD/dsh-go-desktop-packaging/patches/desktop.patch"
-   git -C dsh-go apply --3way "$PWD/dsh-go-desktop-packaging/patches/wayland.patch"
+   patch_dir="$PWD/dsh-go-desktop-packaging/patches/v2.3.0"
+   for p in "$patch_dir"/[0-9]*.patch; do
+     git -C dsh-go apply --ignore-whitespace "$p" || break
+   done
    ```
 
-   `patches/wayland.patch` 依赖 `patches/desktop.patch` 提供的桌面控制代码，必须先应用桌面补丁；不需要 Wayland 支持时可只应用桌面补丁。
+   不需要 Wayland 桌面控制时，跳过 `060` 和 `070`；macOS 构建也跳过这两份。
 
 3. 准备工具链：
 
@@ -46,7 +50,7 @@
    - macOS：安装 Xcode 命令行工具，确保 `flutter build macos` 可用。若使用较旧的 Xcode / macOS SDK 构建失败，可在首次 `flutter pub get` 之后应用依赖兼容补丁（按 `pubspec.lock` 当前解析的包版本制作，版本变化时需更新补丁）：
 
      ```bash
-     patch -d "$HOME/.pub-cache/hosted/pub.dev" -p1 < "$PWD/dsh-go-desktop-packaging/patches/macos-deps-compat.patch"
+     patch -d "$HOME/.pub-cache/hosted/pub.dev" -p1 < "$PWD/dsh-go-desktop-packaging/patches/v2.3.0/macos/deps-compat.patch"
      ```
 
 4. 执行构建（脚本会固定版本下载 Node 22 LTS，并输出到指定目录）：
@@ -78,10 +82,10 @@ sudo firewall-cmd --reload
 
 ## 上游更新时
 
-拉取新 tag 后按顺序重新应用 `patches/desktop.patch` 和 `patches/wayland.patch` 并本地构建。若 `git apply --3way` 冲突，说明补丁需要适配上游改动；调整补丁后重新验证构建。本仓库不会自动发布任何产物。
+为新 tag 建立 `patches/<上游 tag>/`，按编号迁移仍需要的补丁并重新验证构建；旧版本目录保留。
 
 ## 许可证与归属
 
-- 本仓库的脚本、`patches/desktop.patch` 与 `patches/wayland.patch` 以 **GNU AGPL v3.0（AGPL-3.0）** 发布，见 [LICENSE](LICENSE)。补丁包含上游 `ccch1mneyyy/dsh-go` 的 AGPL-3.0 代码上下文并修改其源码，属于衍生作品，因此沿用上游许可，不另选宽松许可证。
-- 对应源码为上游 tag 加上本仓库的 `patches/desktop.patch` 与 `patches/wayland.patch`；如需对外分发构建产物，请自行履行 AGPL-3.0 的对应源码提供与署名义务，并保留上游项目与作者署名（主仓库 <https://github.com/ccch1mneyyy/dsh-go>）。
+- 本仓库的脚本、`patches/<上游 tag>/` 下的源码补丁 以 **GNU AGPL v3.0（AGPL-3.0）** 发布，见 [LICENSE](LICENSE)。补丁包含上游 `ccch1mneyyy/dsh-go` 的 AGPL-3.0 代码上下文并修改其源码，属于衍生作品，因此沿用上游许可，不另选宽松许可证。
+- 对应源码为上游 tag 加上本仓库中对应版本目录 `patches/<上游 tag>/` 下的源码补丁；如需对外分发构建产物，请自行履行 AGPL-3.0 的对应源码提供与署名义务，并保留上游项目与作者署名（主仓库 <https://github.com/ccch1mneyyy/dsh-go>）。
 - **品牌素材不在 AGPL 范围内**：上游 `ASSETS.md` 明确 DSH Go 名称、标识（当前桌面打包图标来自上游应用图标）及吉祥物归原作者所有，仅允许为构建、测试和运行本仓库使用。本仓库仅建议自用；若要公开发布修改版或衍生版，请更换自己的名称与图标，或先取得原作者授权。

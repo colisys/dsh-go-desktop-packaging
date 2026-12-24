@@ -1,0 +1,2087 @@
+diff --git a/app/lib/desktop/control/desktop_control_host.dart b/app/lib/desktop/control/desktop_control_host.dart
+index 22a1d696c74cfeea855b42b8cd7ed885e5bdc094..d5d18546bc97aa538ca5938624d192105fa8e0c9 100644
+--- a/app/lib/desktop/control/desktop_control_host.dart
++++ b/app/lib/desktop/control/desktop_control_host.dart
+@@ -15,7 +15,11 @@ Future<DesktopBackend> createDesktopBackend() async {
+   if (Platform.isLinux) return LinuxDesktopBackend.create();
+   if (Platform.isMacOS) return MacDesktopBackend.create();
+   final platform = Platform.operatingSystem;
+-  return UnsupportedBackend(platform, 'unsupported', '$platform 桌面控制尚未实现；当前支持 Linux X11 与 macOS。');
++  return UnsupportedBackend(
++    platform,
++    'unsupported',
++    '$platform 桌面控制尚未实现；当前支持 Linux（X11 与 xdg-desktop-portal Wayland）和 macOS。',
++  );
+ }
+ 
+ class DesktopControlHost {
+diff --git a/app/lib/desktop/control/desktop_control_service.dart b/app/lib/desktop/control/desktop_control_service.dart
+index 85e432c36d2f35a1e4a18efc3e9736a1cae3da0e..19f33d4c3585eaf6cbf61b5f75e9cb7af302dbbb 100644
+--- a/app/lib/desktop/control/desktop_control_service.dart
++++ b/app/lib/desktop/control/desktop_control_service.dart
+@@ -126,13 +126,12 @@ class DesktopControlService {
+     String? displayId,
+   }) async {
+     final displays = await backend.displays();
+-    if (displays.isEmpty) throw const DesktopControlException('no-display', '没有可用的显示器。');
+     if (windowId != null && windowId.isNotEmpty) {
+       final window = (await backend.windows()).where((w) => w.id == windowId).firstOrNull;
+       if (window == null) {
+         throw DesktopControlException('window-not-found', '找不到窗口 $windowId，请先调用 windows 查看。');
+       }
+-      final display = displays.where((d) => d.id == window.displayId).firstOrNull ?? displays.first;
++      final display = displays.where((d) => d.id == window.displayId).firstOrNull ?? displays.firstOrNull;
+       return (window: window, display: display);
+     }
+     if (displayId != null && displayId.isNotEmpty) {
+@@ -140,7 +139,14 @@ class DesktopControlService {
+       if (display == null) throw DesktopControlException('display-not-found', '找不到屏幕 $displayId。');
+       return (window: null, display: display);
+     }
+-    final active = (await backend.windows()).where((w) => w.active).firstOrNull;
++    final windows = await backend.windows();
++    if (displays.isEmpty) {
++      if (windows.isEmpty) throw const DesktopControlException('no-display', '没有可用的显示器。');
++      // A portal session can contain only selected windows. Use the first one
++      // as the default target instead of requiring a monitor stream.
++      return (window: windows.first, display: null);
++    }
++    final active = windows.where((w) => w.active).firstOrNull;
+     if (active != null) {
+       final display = displays.where((d) => d.id == active.displayId).firstOrNull ?? displays.first;
+       return (window: active, display: display);
+@@ -160,7 +166,10 @@ class DesktopControlService {
+     if (!permissions.canCapture) {
+       throw const DesktopControlException('permission-required', '没有屏幕录制权限，请先调用 permissions(request:true) 并按系统提示授权。');
+     }
+-    final bounds = window?.bounds ?? display!.bounds;
++    final bounds = window?.bounds ?? display?.bounds;
++    if (bounds == null) {
++      throw const DesktopControlException('no-display', '没有可用的显示器或共享窗口。');
++    }
+     if (bounds.width <= 0 || bounds.height <= 0) {
+       throw const DesktopControlException('bad-target', '目标窗口或屏幕没有可截图的区域（可能已最小化）。');
+     }
+@@ -196,7 +205,7 @@ class DesktopControlService {
+       id: id,
+       target: window != null ? '窗口「${_truncate(window.title, 60)}」' : '屏幕 ${display!.id}',
+       windowId: window?.id,
+-      displayId: display!.id,
++      displayId: display?.id ?? window?.displayId ?? 'portal',
+       bounds: bounds,
+       imageWidth: captured.width,
+       imageHeight: captured.height,
+diff --git a/app/lib/desktop/control/linux_backend.dart b/app/lib/desktop/control/linux_backend.dart
+index 05ff5f8fd6a9b37fd86e971e6c3d3fbdfa50bd9a..f2fa3c0bc293e0565b4dbecefc57a935b83d64b4 100644
+--- a/app/lib/desktop/control/linux_backend.dart
++++ b/app/lib/desktop/control/linux_backend.dart
+@@ -1,7 +1,7 @@
+-// The Linux backend: runs the X11/AT-SPI worker in its own isolate and exposes it
+-// through the platform-neutral DesktopBackend contract. X11 sessions are
+-// supported; a Wayland-only session has no backend yet and is reported as
+-// unsupported instead of failing later.
++// The Linux backend: X11/AT-SPI runs in its own isolate; Wayland sessions use
++// the xdg-desktop-portal helper (see wayland_backend.dart). When the portal is
++// unavailable, an XWayland DISPLAY is used as a transparent fallback; a pure
++// Wayland session without the portal is reported as unsupported.
+ 
+ import 'dart:async';
+ import 'dart:io';
+@@ -12,9 +12,27 @@ import 'dart:ui' show Offset;
+ import 'control_types.dart';
+ import 'desktop_backend.dart';
+ import 'linux_worker.dart';
++import 'wayland_backend.dart';
++
++/// Whether the Linux desktop session should try the Wayland portal first.
++/// An explicit X11 session type wins even if a Wayland socket is inherited, so
++/// X11/XWayland window control is preserved when the session is X11.
++bool linuxWaylandSession(Map<String, String> env) {
++  final sessionType = (env['XDG_SESSION_TYPE'] ?? '').toLowerCase();
++  if (sessionType == 'x11') return false;
++  return sessionType == 'wayland' || (env['WAYLAND_DISPLAY'] ?? '').isNotEmpty;
++}
+ 
+ class LinuxDesktopBackend implements DesktopBackend {
+-  LinuxDesktopBackend._(this._isolate, this._send, this._receive, this._session, this._pending, this._subscription);
++  LinuxDesktopBackend._(
++    this._isolate,
++    this._send,
++    this._receive,
++    this._session,
++    this._pending,
++    this._subscription,
++    this._fallbackNote,
++  );
+ 
+   final Isolate _isolate;
+   final SendPort _send;
+@@ -22,6 +40,7 @@ class LinuxDesktopBackend implements DesktopBackend {
+   final String _session;
+   final Map<int, Completer<Object?>> _pending;
+   final StreamSubscription<dynamic> _subscription;
++  final String? _fallbackNote;
+   int _nextId = 0;
+   bool _disposed = false;
+   bool _dead = false;
+@@ -35,12 +54,21 @@ class LinuxDesktopBackend implements DesktopBackend {
+   static Future<DesktopBackend> create() async {
+     final env = Platform.environment;
+     final display = env['DISPLAY'] ?? '';
+-    final waylandSession =
+-        (env['WAYLAND_DISPLAY'] ?? '').isNotEmpty || (env['XDG_SESSION_TYPE'] ?? '').toLowerCase() == 'wayland';
+-    if (display.isEmpty) {
+-      if (waylandSession) {
+-        return UnsupportedBackend('linux', 'wayland', 'Wayland 原生会话尚未支持；当前仅支持 X11（或 XWayland 下的 X11 窗口）。');
++    final waylandSession = linuxWaylandSession(env);
++    String? fallbackNote;
++    if (waylandSession) {
++      final executable = '${File(Platform.resolvedExecutable).parent.path}/desktop_portal_helper';
++      try {
++        return await WaylandDesktopBackend.create(executable: executable);
++      } on Object catch (error) {
++        final reason = error is DesktopControlException ? error.message : '$error';
++        if (display.isEmpty) {
++          return UnsupportedBackend('linux', 'wayland', 'Wayland 原生桌面控制不可用：$reason');
++        }
++        fallbackNote = 'Wayland portal 不可用，已回退到 XWayland/X11 窗口控制：$reason';
+       }
++    }
++    if (display.isEmpty) {
+       return UnsupportedBackend('linux', 'unsupported', '没有 DISPLAY，无法连接 X11 显示器。');
+     }
+     final receive = ReceivePort();
+@@ -111,7 +139,7 @@ class LinuxDesktopBackend implements DesktopBackend {
+       // an unsupported backend rather than break app startup.
+       final permissions = await call('permissions', const {}).timeout(const Duration(seconds: 10));
+       final session = (permissions as Map)['session'] as String? ?? (waylandSession ? 'xwayland' : 'x11');
+-      final backend = LinuxDesktopBackend._(isolate, send, receive, session, pending, subscription);
++      final backend = LinuxDesktopBackend._(isolate, send, receive, session, pending, subscription, fallbackNote);
+       backend._nextId = nextId;
+       created = backend;
+       return backend;
+@@ -120,7 +148,11 @@ class LinuxDesktopBackend implements DesktopBackend {
+       receive.close();
+       isolate?.kill(priority: Isolate.immediate);
+       if (waylandSession) {
+-        return UnsupportedBackend('linux', 'wayland', 'Wayland 原生会话尚未支持：无法建立 X11 桌面控制。');
++        return UnsupportedBackend(
++          'linux',
++          'wayland',
++          'Wayland 原生桌面控制不可用，XWayland 回退也失败：${fallbackNote == null ? '' : '$fallbackNote；'}$error',
++        );
+       }
+       return UnsupportedBackend('linux', 'unsupported', '无法启动 Linux 桌面控制：$error');
+     }
+@@ -321,7 +353,7 @@ class LinuxDesktopBackend implements DesktopBackend {
+       screen: _state(map['screen']),
+       accessibility: _state(map['accessibility']),
+       treeAvailable: map['treeAvailable'] == true,
+-      notes: List<String>.from(map['notes'] as List? ?? const []),
++      notes: [...List<String>.from(map['notes'] as List? ?? const []), ?_fallbackNote],
+     );
+   }
+ 
+diff --git a/app/lib/desktop/control/wayland_backend.dart b/app/lib/desktop/control/wayland_backend.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..7119033b121bb11e2999b19e71f5bd6c21e158c4
+--- /dev/null
++++ b/app/lib/desktop/control/wayland_backend.dart
+@@ -0,0 +1,367 @@
++// The Wayland desktop backend. A local helper process owns one RemoteDesktop
++// portal session (with ScreenCast sources) and performs PipeWire captures. This
++// backend maps the portal's selected streams onto the platform-neutral desktop
++// rectangles and sends input to the stream that contains the requested point.
++
++import 'dart:ui' show Offset;
++
++import 'package:image/image.dart' as img;
++
++import 'control_types.dart';
++import 'desktop_backend.dart';
++import 'wayland_keys.dart';
++import 'wayland_portal.dart';
++import 'wayland_portal_process.dart';
++
++class WaylandDesktopBackend implements DesktopBackend {
++  WaylandDesktopBackend(this._bridge);
++
++  final WaylandPortalBridge _bridge;
++  WaylandPortalLayout? _layout;
++  bool _disposed = false;
++
++  @override
++  String get platform => 'linux';
++
++  @override
++  String get session => 'wayland';
++
++  /// Starts the native helper and verifies that the portal interfaces and
++  /// GStreamer plugins are present. Throws a [DesktopControlException] when the
++  /// portal is unusable so the Linux backend can fall back to X11/XWayland.
++  static Future<WaylandDesktopBackend> create({required String executable}) async {
++    final bridge = await WaylandPortalProcess.start(executable: executable);
++    try {
++      final status = await bridge.status();
++      if (!status.usable) {
++        final reason = status.note.isNotEmpty ? status.note : '桌面 portal 或 GStreamer 不可用。';
++        throw DesktopControlException('wayland-unavailable', 'Wayland 桌面控制不可用：$reason');
++      }
++      return WaylandDesktopBackend(bridge);
++    } on Object {
++      await bridge.dispose();
++      rethrow;
++    }
++  }
++
++  @override
++  Future<DesktopPermissions> permissions() async {
++    _ensureReady();
++    final status = await _bridge.status();
++    if (!status.active) _layout = null;
++    return _permissionsFromStatus(status);
++  }
++
++  @override
++  Future<DesktopPermissions> requestPermissions() async {
++    _ensureReady();
++    try {
++      final streams = await _bridge.authorize();
++      if (streams.isEmpty) {
++        throw const DesktopControlException('portal-failed', '没有选择要共享的屏幕或窗口。');
++      }
++      _layout = buildWaylandPortalLayout(streams);
++      final status = await _bridge.status();
++      if (!status.active) {
++        _layout = null;
++        throw const DesktopControlException('permission-required', '桌面 portal 会话没有保持激活；请重新请求授权。');
++      }
++      return _permissionsFromStatus(status);
++    } on DesktopControlException catch (error) {
++      _layout = null;
++      if (error.code == 'portal-cancelled' || error.code == 'portal-timeout') {
++        return DesktopPermissions(
++          platform: platform,
++          session: session,
++          input: DesktopPermissionState.denied,
++          screen: DesktopPermissionState.denied,
++          accessibility: DesktopPermissionState.unsupported,
++          notes: [error.message, '需要时可再次调用 permissions(request:true) 重新发起授权。', ..._fixedNotes()],
++        );
++      }
++      rethrow;
++    }
++  }
++
++  @override
++  Future<List<DesktopDisplay>> displays() async => (await _requireLayout()).displays;
++
++  @override
++  Future<List<DesktopWindow>> windows() async => (await _requireLayout()).windows;
++
++  @override
++  Future<CapturedImage> capture(DesktopRect bounds, {String? windowId}) async {
++    final layout = await _requireLayout();
++    final target = _captureTarget(layout, bounds, windowId);
++    final captured = await _bridgeCall(() => _bridge.capture(target.stream.node));
++    return _cropCaptured(captured, target, bounds);
++  }
++
++  @override
++  Future<DesktopElementScan> elements(DesktopRect bounds, {String? windowId}) async => const DesktopElementScan(
++    elements: [],
++    accessibility: DesktopAccessibility.none,
++    note: 'Wayland portal 不提供无障碍元素树；请读截图后用坐标操作。',
++  );
++
++  @override
++  Future<bool> performAction(DesktopElement element, String action) async => false;
++
++  @override
++  Future<bool> setText(DesktopElement element, String text) async => false;
++
++  @override
++  void releaseElement(DesktopElement element) {}
++
++  @override
++  Future<void> activateWindow(String windowId) async {
++    // RemoteDesktop input follows the compositor's current focus and the portal
++    // has no API to raise a selected window. This is intentionally a no-op; the
++    // permissions notes state the limitation.
++    _ensureReady();
++  }
++
++  @override
++  Future<void> pointerMove(Offset point) async {
++    final target = await _pointTarget(point);
++    await _bridgeCall(() => _bridge.pointer(target.stream.node, target.x, target.y));
++  }
++
++  @override
++  Future<void> click(Offset point, {DesktopClickButton button = DesktopClickButton.left, int count = 1}) async {
++    final target = await _pointTarget(point);
++    await _bridgeCall(
++      () =>
++          _bridge.click(target.stream.node, target.x, target.y, button: _buttonCode(button), count: count.clamp(1, 3)),
++    );
++  }
++
++  @override
++  Future<void> hold(
++    Offset point, {
++    DesktopClickButton button = DesktopClickButton.left,
++    Duration duration = const Duration(milliseconds: 600),
++  }) async {
++    final target = await _pointTarget(point);
++    await _bridgeCall(
++      () => _bridge.hold(
++        target.stream.node,
++        target.x,
++        target.y,
++        button: _buttonCode(button),
++        durationMs: duration.inMilliseconds,
++      ),
++    );
++  }
++
++  @override
++  Future<void> scroll(Offset point, DesktopScrollDirection direction, {int amount = 3}) async {
++    final target = await _pointTarget(point);
++    final steps = amount.clamp(1, 20);
++    final (axis, signedSteps) = switch (direction) {
++      DesktopScrollDirection.up => (0, -steps),
++      DesktopScrollDirection.down => (0, steps),
++      DesktopScrollDirection.left => (1, -steps),
++      DesktopScrollDirection.right => (1, steps),
++    };
++    await _bridgeCall(() => _bridge.scroll(target.stream.node, target.x, target.y, axis, signedSteps));
++  }
++
++  @override
++  Future<void> drag(Offset from, Offset to, {Duration duration = const Duration(milliseconds: 350)}) async {
++    final layout = await _requireLayout();
++    final start = _pointInLayout(layout, from);
++    final end = _pointInLayout(layout, to);
++    if (start.stream.node != end.stream.node) {
++      throw const DesktopControlException('unsupported', 'Wayland portal 不支持跨屏幕或跨窗口的拖动；请在同一个观测内拖动。');
++    }
++    await _bridgeCall(() => _bridge.drag(start.stream.node, start.x, start.y, end.x, end.y, duration.inMilliseconds));
++  }
++
++  @override
++  Future<void> key(String combination) async {
++    final ({int keysym, List<int> modifiers}) parsed;
++    try {
++      parsed = keysymsForCombination(combination);
++    } on FormatException catch (error) {
++      throw DesktopControlException('bad-argument', error.message);
++    }
++    await _bridgeCall(() => _bridge.key(parsed.keysym, parsed.modifiers));
++  }
++
++  @override
++  Future<void> typeText(String text) async {
++    await _bridgeCall(() => _bridge.typeText(text));
++  }
++
++  @override
++  Future<void> dispose() async {
++    if (_disposed) return;
++    _disposed = true;
++    _layout = null;
++    await _bridge.dispose();
++  }
++
++  DesktopPermissions _permissionsFromStatus(PortalStatus status) {
++    DesktopPermissionState input;
++    DesktopPermissionState screen;
++    if (!status.usable) {
++      input = DesktopPermissionState.unsupported;
++      screen = DesktopPermissionState.unsupported;
++    } else if (status.active) {
++      input = status.input ? DesktopPermissionState.granted : DesktopPermissionState.unsupported;
++      screen = status.screen ? DesktopPermissionState.granted : DesktopPermissionState.unsupported;
++    } else {
++      input = DesktopPermissionState.notDetermined;
++      screen = DesktopPermissionState.notDetermined;
++    }
++    final notes = <String>[];
++    if (status.note.isNotEmpty) notes.add(status.note);
++    notes.addAll(_fixedNotes());
++    if (status.active && _layout != null && !_layout!.hasMonitors) {
++      notes.add('当前 portal 会话只选择了窗口，没有共享显示器；screen 需要指定 window，或由工具选择第一个共享窗口。');
++    }
++    return DesktopPermissions(
++      platform: platform,
++      session: session,
++      input: input,
++      screen: screen,
++      accessibility: DesktopPermissionState.unsupported,
++      treeAvailable: false,
++      notes: notes,
++    );
++  }
++
++  List<String> _fixedNotes() => [
++    'Wayland 下通过 xdg-desktop-portal 请求授权；首次截图或输入前需调用 permissions(request:true)。',
++    'portal 只暴露用户选择共享的屏幕和窗口，不提供全局窗口枚举、窗口激活或无障碍元素树。',
++    '键盘输入发送到当前焦点，所选窗口不会被强制激活；光标是否嵌入截图由合成器决定。',
++    if (_layout?.hasWindows == true) '所选窗口的全局位置是工具虚拟排列；portal 不提供真实窗口坐标。若合成器未返回窗口逻辑尺寸，会使用首帧像素尺寸估算，HiDPI 或缩放时坐标可能偏差。',
++  ];
++
++  Future<WaylandPortalLayout> _requireLayout() async {
++    _ensureReady();
++    final status = await _bridge.status();
++    if (!status.active) {
++      _layout = null;
++      throw const DesktopControlException(
++        'permission-required',
++        'Wayland portal 会话尚未授权或已被关闭；请调用 permissions(request:true) 重新授权。',
++      );
++    }
++    var layout = _layout;
++    if (layout == null) {
++      // A session can already be active when the Dart side has no cached
++      // layout (for example after the helper outlived an older connection).
++      // AUTHORIZE returns the existing streams without showing a second dialog.
++      final streams = await _bridgeCall(() => _bridge.authorize());
++      if (streams.isEmpty) {
++        throw const DesktopControlException('portal-failed', '当前 portal 会话没有共享流。');
++      }
++      layout = buildWaylandPortalLayout(streams);
++      _layout = layout;
++    }
++    return layout;
++  }
++
++  PortalStreamPlacement _captureTarget(WaylandPortalLayout layout, DesktopRect bounds, String? windowId) {
++    if (windowId != null) {
++      for (final placement in layout.placements) {
++        if (placement.stream.isWindow && 'w${placement.stream.node}' == windowId) {
++          _checkCapturedRegion(placement, bounds);
++          return placement;
++        }
++      }
++      throw DesktopControlException('window-not-found', '找不到共享窗口 $windowId。');
++    }
++    final intersects = <PortalStreamPlacement>[];
++    for (final placement in layout.placements) {
++      final clipped = placement.bounds.intersect(bounds);
++      if (clipped.width > 0 && clipped.height > 0) intersects.add(placement);
++    }
++    if (intersects.isEmpty) {
++      throw const DesktopControlException('bad-target', '截图区域不在当前 portal 共享的屏幕或窗口内。');
++    }
++    if (intersects.length > 1) {
++      throw const DesktopControlException('unsupported', 'Wayland portal 一次只能截取一个共享屏幕或窗口；请分别截图。');
++    }
++    final target = intersects.first;
++    _checkCapturedRegion(target, bounds);
++    return target;
++  }
++
++  void _checkCapturedRegion(PortalStreamPlacement target, DesktopRect bounds) {
++    final clipped = target.bounds.intersect(bounds);
++    if (clipped.width <= 0 || clipped.height <= 0) {
++      throw const DesktopControlException('bad-target', '截图区域与共享屏幕或窗口没有重叠。');
++    }
++    if (clipped.width + 0.01 < bounds.width || clipped.height + 0.01 < bounds.height) {
++      throw const DesktopControlException('unsupported', 'Wayland portal 不支持跨出所选屏幕或窗口的截图区域。');
++    }
++  }
++
++  CapturedImage _cropCaptured(PortalCapture captured, PortalStreamPlacement target, DesktopRect requested) {
++    final whole =
++        (requested.x - target.bounds.x).abs() < 0.01 &&
++        (requested.y - target.bounds.y).abs() < 0.01 &&
++        (requested.width - target.bounds.width).abs() < 0.01 &&
++        (requested.height - target.bounds.height).abs() < 0.01;
++    if (whole) return CapturedImage(png: captured.png, width: captured.width, height: captured.height);
++
++    final image = img.decodePng(captured.png);
++    if (image == null) {
++      throw const DesktopControlException('capture-failed', '无法解码 Wayland 截图，不能裁剪请求区域。');
++    }
++    final scaleX = captured.width / target.bounds.width;
++    final scaleY = captured.height / target.bounds.height;
++    final left = ((requested.x - target.bounds.x) * scaleX).floor().clamp(0, captured.width - 1);
++    final top = ((requested.y - target.bounds.y) * scaleY).floor().clamp(0, captured.height - 1);
++    final right = ((requested.right - target.bounds.x) * scaleX).ceil().clamp(left + 1, captured.width);
++    final bottom = ((requested.bottom - target.bounds.y) * scaleY).ceil().clamp(top + 1, captured.height);
++    final cropped = img.copyCrop(image, x: left, y: top, width: right - left, height: bottom - top);
++    return CapturedImage(png: img.encodePng(cropped), width: cropped.width, height: cropped.height);
++  }
++
++  Future<({PortalStreamInfo stream, double x, double y})> _pointTarget(Offset point) async {
++    final layout = await _requireLayout();
++    return _pointInLayout(layout, point);
++  }
++
++  ({PortalStreamInfo stream, double x, double y}) _pointInLayout(WaylandPortalLayout layout, Offset point) {
++    final placement = layout.placementForPoint(point.dx, point.dy);
++    if (placement == null) {
++      throw const DesktopControlException('outside-bounds', '坐标不在当前 portal 共享的屏幕或窗口内。');
++    }
++    final x = (point.dx - placement.bounds.x) * placement.stream.logicalWidth / placement.bounds.width;
++    final y = (point.dy - placement.bounds.y) * placement.stream.logicalHeight / placement.bounds.height;
++    return (stream: placement.stream, x: x, y: y);
++  }
++
++  static int _buttonCode(DesktopClickButton button) => switch (button) {
++    DesktopClickButton.left => 0x110,
++    DesktopClickButton.right => 0x111,
++    DesktopClickButton.middle => 0x112,
++  };
++
++  Future<T> _bridgeCall<T>(Future<T> Function() action) async {
++    try {
++      return await action();
++    } on DesktopControlException catch (error) {
++      if (error.code == 'no-session') {
++        _layout = null;
++        throw const DesktopControlException(
++          'permission-required',
++          'Wayland portal 会话已关闭或尚未授权；请调用 permissions(request:true) 重新授权。',
++        );
++      }
++      if (error.code == 'portal-cancelled') {
++        throw DesktopControlException('permission-required', error.message);
++      }
++      rethrow;
++    }
++  }
++
++  void _ensureReady() {
++    if (_disposed) throw const DesktopControlException('unsupported', 'Wayland 桌面控制已关闭。');
++  }
++}
+diff --git a/app/lib/desktop/control/wayland_keys.dart b/app/lib/desktop/control/wayland_keys.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..1961a1b0239429165d61e0be67d06b5f27ab8225
+--- /dev/null
++++ b/app/lib/desktop/control/wayland_keys.dart
+@@ -0,0 +1,93 @@
++// X11 keysyms for the Wayland RemoteDesktop portal. The portal's
++// NotifyKeyboardKeysym sends symbols rather than physical keycodes, so the same
++// combination parser as X11 can be reused and each token only needs a keysym.
++
++import 'linux_keys.dart';
++
++const Map<String, int> _namedKeysyms = {
++  'Return': 0xff0d,
++  'Escape': 0xff1b,
++  'BackSpace': 0xff08,
++  'Delete': 0xffff,
++  'Tab': 0xff09,
++  'space': 0x0020,
++  'Up': 0xff52,
++  'Down': 0xff54,
++  'Left': 0xff51,
++  'Right': 0xff53,
++  'Home': 0xff50,
++  'End': 0xff57,
++  'Page_Up': 0xff55,
++  'Page_Down': 0xff56,
++  'Insert': 0xff63,
++  'Print': 0xff61,
++  'Menu': 0xff67,
++  'Pause': 0xff13,
++  'Sys_Req': 0xff15,
++  'Break': 0xff6b,
++  'Clear': 0xff0b,
++  'Cancel': 0xff69,
++  'Help': 0xff6a,
++  'Execute': 0xff62,
++  'Select': 0xff60,
++  'Undo': 0xff65,
++  'Redo': 0xff66,
++  'Find': 0xff68,
++  'Control_L': 0xffe3,
++  'Control_R': 0xffe4,
++  'Shift_L': 0xffe1,
++  'Shift_R': 0xffe2,
++  'Alt_L': 0xffe9,
++  'Alt_R': 0xffea,
++  'Meta_L': 0xffe7,
++  'Meta_R': 0xffe8,
++  'Super_L': 0xffeb,
++  'Super_R': 0xffec,
++  'Caps_Lock': 0xffe5,
++  'Shift_Lock': 0xffe6,
++  'Num_Lock': 0xff7f,
++  'Scroll_Lock': 0xff14,
++  'Mode_switch': 0xff7e,
++  'ISO_Level3_Shift': 0xfe03,
++  'KP_Enter': 0xff8d,
++  'KP_Tab': 0xff89,
++  'KP_Insert': 0xff9e,
++  'KP_Delete': 0xff9f,
++  'KP_Home': 0xff95,
++  'KP_End': 0xff9c,
++  'KP_Page_Up': 0xff9a,
++  'KP_Page_Down': 0xff9b,
++  'KP_Up': 0xff97,
++  'KP_Down': 0xff99,
++  'KP_Left': 0xff96,
++  'KP_Right': 0xff98,
++};
++
++/// Keysym for a canonical key token. Printable characters use their Unicode
++/// codepoint (ASCII directly, everything else as the X11 Unicode range), while
++/// named keys come from the table above.
++int keysymForToken(String token) {
++  final runes = token.runes;
++  if (runes.length == 1) {
++    final rune = runes.first;
++    if (rune <= 0x7e) return rune;
++    return 0x01000000 | rune;
++  }
++  final named = _namedKeysyms[token];
++  if (named != null) return named;
++  if (RegExp(r'^F([1-9]|1[0-2])$').hasMatch(token)) {
++    final number = int.parse(token.substring(1));
++    return 0xffbe + number - 1;
++  }
++  throw FormatException('Wayland 下无法识别的按键：$token');
++}
++
++/// A shortcut split into its main keysym and modifier keysyms, in the order
++/// they should be pressed.
++({int keysym, List<int> modifiers}) keysymsForCombination(String combination) {
++  final parsed = parseKeyCombination(combination);
++  return (
++    keysym: keysymForToken(parsed.key),
++    modifiers: [for (final modifier in parsed.modifiers) keysymForToken(modifier)],
++  );
++}
+diff --git a/app/lib/desktop/control/wayland_portal.dart b/app/lib/desktop/control/wayland_portal.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..60cc99c58c715ff142cdff0d12321c31b8dd825c
+--- /dev/null
++++ b/app/lib/desktop/control/wayland_portal.dart
+@@ -0,0 +1,204 @@
++// Shared pieces of the Wayland desktop backend: the portal helper's stream
++// metadata, the virtual desktop layout used for screenshots and coordinates,
++// and the transport contract the helper process implements. The layout code is
++// pure so it can be tested without a compositor or a portal dialog.
++
++import 'dart:typed_data';
++import 'dart:ui' show Offset;
++
++import 'control_types.dart';
++
++class PortalStatus {
++  const PortalStatus({
++    required this.portalAvailable,
++    required this.usable,
++    required this.gstReady,
++    required this.active,
++    required this.input,
++    required this.screen,
++    this.note = '',
++  });
++
++  final bool portalAvailable;
++  final bool usable;
++  final bool gstReady;
++  final bool active;
++  final bool input;
++  final bool screen;
++  final String note;
++}
++
++class PortalStreamInfo {
++  const PortalStreamInfo({
++    required this.node,
++    required this.id,
++    required this.sourceType,
++    required this.hasPosition,
++    required this.positionX,
++    required this.positionY,
++    required this.logicalWidth,
++    required this.logicalHeight,
++    required this.pixelWidth,
++    required this.pixelHeight,
++  });
++
++  final int node;
++  final String id;
++  final int sourceType;
++  final bool hasPosition;
++  final int positionX;
++  final int positionY;
++  final int logicalWidth;
++  final int logicalHeight;
++  final int pixelWidth;
++  final int pixelHeight;
++
++  bool get isWindow => sourceType == 2;
++
++  bool get isMonitor => !isWindow;
++}
++
++class PortalCapture {
++  const PortalCapture({required this.png, required this.width, required this.height});
++
++  final Uint8List png;
++  final int width;
++  final int height;
++}
++
++class PortalStreamPlacement {
++  const PortalStreamPlacement({required this.stream, required this.bounds});
++
++  final PortalStreamInfo stream;
++  final DesktopRect bounds;
++}
++
++class WaylandPortalLayout {
++  const WaylandPortalLayout({required this.placements, required this.displays, required this.windows});
++
++  final List<PortalStreamPlacement> placements;
++  final List<DesktopDisplay> displays;
++  final List<DesktopWindow> windows;
++
++  bool get hasMonitors => displays.isNotEmpty;
++  bool get hasWindows => windows.isNotEmpty;
++
++  PortalStreamPlacement? placementForPoint(double x, double y) {
++    for (final placement in placements) {
++      if (placement.bounds.contains(Offset(x, y))) return placement;
++    }
++    return null;
++  }
++}
++
++/// Builds the virtual desktop layout used by the portal backend. Monitors keep
++/// the compositor-provided position when every selected monitor has one;
++/// otherwise they are laid out left to right. Selected windows are placed below
++/// the monitor area because the portal does not expose window positions — these
++/// bounds are virtual and only used to map input back to the selected stream.
++WaylandPortalLayout buildWaylandPortalLayout(List<PortalStreamInfo> streams) {
++  final monitors = streams.where((stream) => stream.isMonitor).toList();
++  final windows = streams.where((stream) => stream.isWindow).toList();
++  final placements = <PortalStreamPlacement>[];
++  final displays = <DesktopDisplay>[];
++
++  final useReportedPositions = monitors.isNotEmpty && monitors.every((stream) => stream.hasPosition);
++  var cursorX = 0.0;
++  var minX = 0.0;
++  var minY = 0.0;
++  var maxRight = 0.0;
++  var maxBottom = 0.0;
++  var haveMonitor = false;
++  for (var i = 0; i < monitors.length; i++) {
++    final stream = monitors[i];
++    final DesktopRect bounds;
++    if (useReportedPositions) {
++      bounds = DesktopRect(
++        stream.positionX.toDouble(),
++        stream.positionY.toDouble(),
++        stream.logicalWidth.toDouble(),
++        stream.logicalHeight.toDouble(),
++      );
++    } else {
++      bounds = DesktopRect(cursorX, 0, stream.logicalWidth.toDouble(), stream.logicalHeight.toDouble());
++      cursorX = bounds.right + 16;
++    }
++    placements.add(PortalStreamPlacement(stream: stream, bounds: bounds));
++    displays.add(
++      DesktopDisplay(
++        id: 'd${stream.node}',
++        name: '显示器 ${stream.id}',
++        bounds: bounds,
++        pixelWidth: stream.pixelWidth > 0 ? stream.pixelWidth : stream.logicalWidth,
++        pixelHeight: stream.pixelHeight > 0 ? stream.pixelHeight : stream.logicalHeight,
++        primary: i == 0,
++      ),
++    );
++    if (!haveMonitor) {
++      minX = bounds.x;
++      minY = bounds.y;
++      maxRight = bounds.right;
++      maxBottom = bounds.bottom;
++      haveMonitor = true;
++    } else {
++      if (bounds.x < minX) minX = bounds.x;
++      if (bounds.y < minY) minY = bounds.y;
++      if (bounds.right > maxRight) maxRight = bounds.right;
++      if (bounds.bottom > maxBottom) maxBottom = bounds.bottom;
++    }
++  }
++
++  final windowOriginX = haveMonitor ? minX : 0.0;
++  var windowY = haveMonitor ? maxBottom + 32 : 0.0;
++  final windowDisplayId = displays.isEmpty ? 'portal' : displays.first.id;
++  final result = <DesktopWindow>[];
++  for (var i = 0; i < windows.length; i++) {
++    final stream = windows[i];
++    final bounds = DesktopRect(windowOriginX, windowY, stream.logicalWidth.toDouble(), stream.logicalHeight.toDouble());
++    windowY = bounds.bottom + 24;
++    placements.add(PortalStreamPlacement(stream: stream, bounds: bounds));
++    final window = DesktopWindow(
++      id: 'w${stream.node}',
++      title: stream.id.isEmpty ? '共享窗口 ${stream.node}' : '共享窗口 ${stream.id}',
++      app: 'Wayland 共享窗口',
++      toolkit: 'wayland-portal',
++      bounds: bounds,
++      displayId: windowDisplayId,
++      active: false,
++      accessibility: DesktopAccessibility.none,
++      accessibilityNote: 'portal 不提供窗口激活或无障碍元素树；键盘输入发送到当前焦点。',
++    );
++    result.add(window);
++  }
++
++  return WaylandPortalLayout(placements: placements, displays: displays, windows: result);
++}
++
++/// The low-level operations the backend needs from the portal helper process.
++/// Tests substitute an in-memory implementation.
++abstract class WaylandPortalBridge {
++  Future<PortalStatus> status();
++
++  /// Opens the portal consent flow. Returns the selected streams. When the
++  /// session is already authorized this returns the existing streams without
++  /// showing another dialog.
++  Future<List<PortalStreamInfo>> authorize();
++
++  Future<PortalCapture> capture(int node);
++
++  Future<void> pointer(int node, double x, double y);
++
++  Future<void> click(int node, double x, double y, {required int button, required int count});
++
++  Future<void> hold(int node, double x, double y, {required int button, required int durationMs});
++
++  Future<void> scroll(int node, double x, double y, int axis, int steps);
++
++  Future<void> drag(int node, double fromX, double fromY, double toX, double toY, int durationMs);
++
++  Future<void> key(int keysym, List<int> modifiers);
++
++  Future<void> typeText(String text);
++
++  Future<void> dispose();
++}
+diff --git a/app/lib/desktop/control/wayland_portal_process.dart b/app/lib/desktop/control/wayland_portal_process.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..172899d467f38dec21303d3a8107c734fb90ff28
+--- /dev/null
++++ b/app/lib/desktop/control/wayland_portal_process.dart
+@@ -0,0 +1,397 @@
++// Runs the native desktop_portal_helper executable and speaks its
++// tab-separated line protocol. The helper owns the portal session and uses
++// GStreamer/PipeWire for frames, so no GLib or GStreamer FFI is needed here.
++
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:typed_data';
++
++import 'control_types.dart';
++import 'wayland_portal.dart';
++
++PortalStatus parsePortalStatusPayload(String payload) {
++  final fields = <String, String>{};
++  for (final line in const LineSplitter().convert(payload)) {
++    final index = line.indexOf('=');
++    if (index < 0) continue;
++    fields[line.substring(0, index)] = line.substring(index + 1);
++  }
++  final noteEncoded = fields['note'] ?? '';
++  var note = '';
++  if (noteEncoded.isNotEmpty) {
++    try {
++      note = utf8.decode(base64.decode(noteEncoded));
++    } on Object {
++      note = '';
++    }
++  }
++  return PortalStatus(
++    portalAvailable: fields['portal'] == '1',
++    usable: fields['usable'] == '1',
++    gstReady: fields['gst'] == '1',
++    active: fields['session'] == '1',
++    input: fields['input'] == '1',
++    screen: fields['screen'] == '1',
++    note: note,
++  );
++}
++
++List<PortalStreamInfo> parsePortalStreamPayload(String payload) {
++  final streams = <PortalStreamInfo>[];
++  for (final line in const LineSplitter().convert(payload)) {
++    final fields = line.split('\t');
++    if (fields.isEmpty || fields.first != 'stream') continue;
++    if (fields.length < 12) {
++      throw const DesktopControlException('portal-failed', 'Wayland 辅助进程返回了不完整的共享流。');
++    }
++    int number(int index) => int.parse(fields[index]);
++    try {
++      streams.add(
++        PortalStreamInfo(
++          node: number(1),
++          id: utf8.decode(base64.decode(fields[2])),
++          sourceType: number(3),
++          hasPosition: number(4) == 1,
++          positionX: number(5),
++          positionY: number(6),
++          logicalWidth: number(8),
++          logicalHeight: number(9),
++          pixelWidth: number(10),
++          pixelHeight: number(11),
++        ),
++      );
++    } on FormatException {
++      throw const DesktopControlException('portal-failed', 'Wayland 辅助进程返回了无法解析的共享流。');
++    }
++  }
++  for (final stream in streams) {
++    if (stream.logicalWidth <= 0 || stream.logicalHeight <= 0) {
++      throw DesktopControlException('capture-failed', '共享流 ${stream.node} 没有有效的逻辑尺寸，无法建立坐标映射。');
++    }
++  }
++  return streams;
++}
++
++PortalCapture parsePortalCapturePayload(List<String> args) {
++  if (args.length < 3) {
++    throw const DesktopControlException('capture-failed', 'Wayland 辅助进程返回了不完整的截图。');
++  }
++  final width = int.tryParse(args[0]);
++  final height = int.tryParse(args[1]);
++  if (width == null || height == null || width <= 0 || height <= 0) {
++    throw const DesktopControlException('capture-failed', 'Wayland 辅助进程返回的截图尺寸无效。');
++  }
++  final Uint8List png;
++  try {
++    png = base64.decode(args[2]);
++  } on FormatException {
++    throw const DesktopControlException('capture-failed', 'Wayland 辅助进程返回的截图不是有效的 base64。');
++  }
++  if (png.length < 8 || png[0] != 0x89 || png[1] != 0x50 || png[2] != 0x4e || png[3] != 0x47) {
++    throw const DesktopControlException('capture-failed', 'Wayland 辅助进程没有返回有效的 PNG。');
++  }
++  return PortalCapture(png: png, width: width, height: height);
++}
++
++class WaylandPortalProcess implements WaylandPortalBridge {
++  WaylandPortalProcess._();
++
++  late final _HelperConnection _connection;
++  final Map<int, Completer<List<String>>> _pending = {};
++  final List<String> _stderrLines = [];
++  Future<void> _tail = Future<void>.value();
++  int _nextId = 0;
++  bool _closed = false;
++  bool _disposed = false;
++
++  static const _probeTimeout = Duration(seconds: 5);
++  static const _statusTimeout = Duration(seconds: 10);
++  static const _authorizeTimeout = Duration(seconds: 195);
++  static const _captureTimeout = Duration(seconds: 30);
++  static const _inputTimeout = Duration(seconds: 15);
++
++  static Future<WaylandPortalProcess> start({required String executable}) async {
++    final file = File(executable);
++    if (!await file.exists()) {
++      throw DesktopControlException('wayland-unavailable', '未找到 Wayland 桌面控制辅助进程：$executable');
++    }
++    final Process process;
++    try {
++      process = await Process.start(executable, const <String>[], runInShell: false);
++    } on Object catch (error) {
++      throw DesktopControlException('wayland-unavailable', '无法启动 Wayland 桌面控制辅助进程：$error');
++    }
++    final bridge = WaylandPortalProcess._();
++    bridge._connection = _HelperConnection(
++      process,
++      onLine: bridge._onLine,
++      onStderr: bridge._onStderrLine,
++      onExit: bridge._onExit,
++    );
++    try {
++      await bridge._request('PING', const [], timeout: _probeTimeout);
++    } on Object catch (error) {
++      await bridge._connection.close(force: true);
++      throw DesktopControlException('wayland-unavailable', 'Wayland 桌面控制辅助进程没有响应：$error');
++    }
++    return bridge;
++  }
++
++  @override
++  Future<PortalStatus> status() async {
++    _ensureOpen();
++    final args = await _request('STATUS', const [], timeout: _statusTimeout);
++    if (args.isEmpty) {
++      throw const DesktopControlException('backend-error', 'Wayland 辅助进程没有返回状态。');
++    }
++    return parsePortalStatusPayload(_decodeText(args.first));
++  }
++
++  @override
++  Future<List<PortalStreamInfo>> authorize() async {
++    _ensureOpen();
++    final args = await _request('AUTHORIZE', const [], timeout: _authorizeTimeout);
++    if (args.isEmpty) {
++      throw const DesktopControlException('portal-failed', 'Wayland 辅助进程没有返回共享流。');
++    }
++    return parsePortalStreamPayload(_decodeText(args.first));
++  }
++
++  @override
++  Future<PortalCapture> capture(int node) async {
++    _ensureOpen();
++    final args = await _request('CAPTURE', [node.toString()], timeout: _captureTimeout);
++    return parsePortalCapturePayload(args);
++  }
++
++  @override
++  Future<void> pointer(int node, double x, double y) async {
++    _ensureOpen();
++    await _request('POINTER', [node.toString(), x.toString(), y.toString()], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> click(int node, double x, double y, {required int button, required int count}) async {
++    _ensureOpen();
++    await _request('CLICK', [
++      node.toString(),
++      x.toString(),
++      y.toString(),
++      button.toString(),
++      count.toString(),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> hold(int node, double x, double y, {required int button, required int durationMs}) async {
++    _ensureOpen();
++    await _request('HOLD', [
++      node.toString(),
++      x.toString(),
++      y.toString(),
++      button.toString(),
++      durationMs.toString(),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> scroll(int node, double x, double y, int axis, int steps) async {
++    _ensureOpen();
++    await _request('SCROLL', [
++      node.toString(),
++      x.toString(),
++      y.toString(),
++      axis.toString(),
++      steps.toString(),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> drag(int node, double fromX, double fromY, double toX, double toY, int durationMs) async {
++    _ensureOpen();
++    await _request('DRAG', [
++      node.toString(),
++      fromX.toString(),
++      fromY.toString(),
++      toX.toString(),
++      toY.toString(),
++      durationMs.toString(),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> key(int keysym, List<int> modifiers) async {
++    _ensureOpen();
++    await _request('KEY', [
++      keysym.toString(),
++      modifiers.length.toString(),
++      ...modifiers.map((value) => value.toString()),
++    ], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> typeText(String text) async {
++    _ensureOpen();
++    if (text.isEmpty) return;
++    await _request('TYPE', [base64.encode(utf8.encode(text))], timeout: _inputTimeout);
++  }
++
++  @override
++  Future<void> dispose() async {
++    if (_disposed) return;
++    _disposed = true;
++    try {
++      await _request('QUIT', const [], timeout: const Duration(seconds: 3));
++    } on Object {
++      // The helper may already have exited; killing it below is enough.
++    }
++    _closed = true;
++    await _connection.close(force: false);
++  }
++
++  Future<List<String>> _request(String method, List<String> args, {required Duration timeout}) {
++    final result = Completer<List<String>>();
++    _tail = _tail.then((_) async {
++      if (_closed) {
++        if (!result.isCompleted) {
++          result.completeError(const DesktopControlException('unsupported', 'Wayland 桌面控制已关闭。'));
++        }
++        return;
++      }
++      final id = ++_nextId;
++      final response = Completer<List<String>>();
++      _pending[id] = response;
++      Timer? timer;
++      try {
++        await _connection.sendLine([id.toString(), method, ...args].join('\t'));
++        timer = Timer(timeout, () {
++          if (response.isCompleted) return;
++          _pending.remove(id);
++          response.completeError(DesktopControlException('backend-error', 'Wayland 辅助进程等待 $method 超时。'));
++        });
++        final parts = await response.future;
++        timer.cancel();
++        if (!result.isCompleted) result.complete(parts);
++      } on DesktopControlException catch (error) {
++        timer?.cancel();
++        _pending.remove(id);
++        if (!result.isCompleted) result.completeError(error);
++        if (error.code == 'backend-error') {
++          _closed = true;
++          await _connection.close(force: true);
++        }
++      } on Object catch (error) {
++        timer?.cancel();
++        _pending.remove(id);
++        if (!result.isCompleted) {
++          result.completeError(DesktopControlException('backend-error', '与 Wayland 辅助进程通信失败：$error'));
++        }
++        _closed = true;
++        await _connection.close(force: true);
++      }
++    });
++    return result.future;
++  }
++
++  void _onLine(String line) {
++    if (line.isEmpty) return;
++    final parts = line.split('\t');
++    final id = int.tryParse(parts.first);
++    if (id == null) return;
++    final response = _pending.remove(id);
++    if (response == null || response.isCompleted) return;
++    if (parts.length < 2) {
++      response.completeError(const DesktopControlException('backend-error', 'Wayland 辅助进程返回了空响应。'));
++      return;
++    }
++    final status = parts[1];
++    if (status == 'OK') {
++      response.complete(parts.sublist(2));
++      return;
++    }
++    if (status == 'ERR' && parts.length >= 4) {
++      var message = 'Wayland 桌面操作失败。';
++      try {
++        message = _decodeText(parts[3]);
++      } on Object {
++        // Keep the fallback message when the helper sent invalid base64.
++      }
++      response.completeError(DesktopControlException(parts[2], message));
++      return;
++    }
++    response.completeError(DesktopControlException('backend-error', 'Wayland 辅助进程返回了无法识别的响应：$status'));
++  }
++
++  void _onStderrLine(String line) {
++    final trimmed = line.trim();
++    if (trimmed.isEmpty) return;
++    _stderrLines.add(trimmed);
++    if (_stderrLines.length > 8) _stderrLines.removeAt(0);
++  }
++
++  void _onExit(int code) {
++    _closed = true;
++    final suffix = _stderrLines.isEmpty ? '' : '：${_stderrLines.last}';
++    final error = DesktopControlException(
++      code == 0 ? 'unsupported' : 'wayland-unavailable',
++      'Wayland 桌面控制辅助进程已退出（$code$suffix）。',
++    );
++    for (final pending in _pending.values) {
++      if (!pending.isCompleted) pending.completeError(error);
++    }
++    _pending.clear();
++  }
++
++  String _decodeText(String encoded) => utf8.decode(base64.decode(encoded));
++
++  void _ensureOpen() {
++    if (_disposed || _closed) {
++      throw const DesktopControlException('unsupported', 'Wayland 桌面控制已关闭。');
++    }
++  }
++}
++
++class _HelperConnection {
++  _HelperConnection(
++    this.process, {
++    required void Function(String line) onLine,
++    required void Function(String line) onStderr,
++    required void Function(int code) onExit,
++  }) {
++    _stdoutSubscription = process.stdout
++        .transform(utf8.decoder)
++        .transform(const LineSplitter())
++        .listen(onLine, onError: (_) => onStderr('Wayland 辅助进程输出流错误。'));
++    _stderrSubscription = process.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen(onStderr);
++    process.exitCode.then((code) => onExit(code), onError: (_) => onExit(-1));
++  }
++
++  final Process process;
++  late final StreamSubscription<String> _stdoutSubscription;
++  late final StreamSubscription<String> _stderrSubscription;
++
++  Future<void> sendLine(String line) async {
++    process.stdin.writeln(line);
++    await process.stdin.flush();
++  }
++
++  Future<void> close({required bool force}) async {
++    if (force) {
++      process.kill(ProcessSignal.sigkill);
++    } else {
++      try {
++        await process.stdin.close();
++      } on Object {
++        // Ignore a broken pipe while shutting down.
++      }
++    }
++    try {
++      await process.exitCode.timeout(const Duration(seconds: 2));
++    } on Object {
++      process.kill(ProcessSignal.sigkill);
++    }
++    await _stdoutSubscription.cancel();
++    await _stderrSubscription.cancel();
++  }
++}
+diff --git a/app/test/desktop/control/desktop_control_service_test.dart b/app/test/desktop/control/desktop_control_service_test.dart
+index 77326e43a09e67311b55cc9d842a645e4ac5fb48..035f437ec4c2430e74c9e909f73a07aca5b8046d 100644
+--- a/app/test/desktop/control/desktop_control_service_test.dart
++++ b/app/test/desktop/control/desktop_control_service_test.dart
+@@ -563,4 +563,26 @@ void main() {
+     expect(scroll.isError, isFalse);
+     expect(backend.scrolls.single.point, const Offset(20, 15));
+   });
++  test('a session with only shared windows defaults screen to the first window', () async {
++    const sharedWindow = DesktopWindow(
++      id: 'w7',
++      title: '共享窗口',
++      app: 'Wayland 共享窗口',
++      toolkit: 'wayland-portal',
++      bounds: DesktopRect(0, 0, 100, 50),
++      displayId: 'portal',
++      accessibility: DesktopAccessibility.none,
++      accessibilityNote: 'portal 不提供窗口激活或无障碍元素树；键盘输入发送到当前焦点。',
++    );
++    final backend = FakeBackend(displayList: const [], windowList: const [sharedWindow]);
++    final service = DesktopControlService(backend: backend);
++    final screen = await service.call('screen', const {'image': true});
++    expect(screen.isError, isFalse);
++    expect(screen.text, contains('观测 o1：窗口「共享窗口」'));
++    expect(screen.text, isNot(contains('没有可用的显示器')));
++    final tap = await service.call('tap', const {'observation': 'o1', 'x': 10, 'y': 10});
++    expect(tap.isError, isFalse);
++    expect(backend.clicks.single.point, const Offset(5, 5));
++    expect(backend.activated, ['w7']);
++  });
+ }
+diff --git a/app/test/desktop/control/linux_backend_environment_test.dart b/app/test/desktop/control/linux_backend_environment_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..55faf20108fd9661595d91c5f29a090e75da536e
+--- /dev/null
++++ b/app/test/desktop/control/linux_backend_environment_test.dart
+@@ -0,0 +1,16 @@
++import 'package:dsh_app/desktop/control/linux_backend.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test('explicit X11 sessions keep the X11 backend path', () {
++    expect(linuxWaylandSession({'XDG_SESSION_TYPE': 'x11', 'WAYLAND_DISPLAY': 'wayland-0'}), isFalse);
++    expect(linuxWaylandSession({'XDG_SESSION_TYPE': 'x11', 'DISPLAY': ':0'}), isFalse);
++  });
++
++  test('Wayland sessions and inherited Wayland sockets use the portal path', () {
++    expect(linuxWaylandSession({'XDG_SESSION_TYPE': 'wayland', 'DISPLAY': ':0'}), isTrue);
++    expect(linuxWaylandSession({'WAYLAND_DISPLAY': 'wayland-0'}), isTrue);
++    expect(linuxWaylandSession({'XDG_SESSION_TYPE': 'wayland'}), isTrue);
++    expect(linuxWaylandSession({}), isFalse);
++  });
++}
+diff --git a/app/test/desktop/control/wayland_backend_test.dart b/app/test/desktop/control/wayland_backend_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..14be60448fe700cab7a2cc2b4acd77a206bfb73e
+--- /dev/null
++++ b/app/test/desktop/control/wayland_backend_test.dart
+@@ -0,0 +1,440 @@
++import 'dart:typed_data';
++
++import 'package:dsh_app/desktop/control/control_types.dart';
++import 'package:dsh_app/desktop/control/desktop_backend.dart';
++import 'package:dsh_app/desktop/control/wayland_backend.dart';
++import 'package:dsh_app/desktop/control/wayland_portal.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:image/image.dart' as img;
++
++Uint8List _png(int width, int height) {
++  final image = img.Image(width: width, height: height);
++  img.fill(image, color: img.ColorRgba8(20, 30, 40, 255));
++  return img.encodePng(image);
++}
++
++class FakePortalBridge implements WaylandPortalBridge {
++  PortalStatus statusState = const PortalStatus(
++    portalAvailable: true,
++    usable: true,
++    gstReady: true,
++    active: false,
++    input: false,
++    screen: false,
++  );
++
++  List<PortalStreamInfo> streams = const [];
++  int authorizeCalls = 0;
++  DesktopControlException? authorizeError;
++  DesktopControlException? captureError;
++  DesktopControlException? clickError;
++  bool disposed = false;
++
++  final captureNodes = <int>[];
++  final captureResults = <int, PortalCapture>{};
++  final pointers = <({int node, double x, double y})>[];
++  final clicks = <({int node, double x, double y, int button, int count})>[];
++  final holds = <({int node, double x, double y, int button, int durationMs})>[];
++  final scrolls = <({int node, double x, double y, int axis, int steps})>[];
++  final drags = <({int node, double fromX, double fromY, double toX, double toY, int durationMs})>[];
++  final keys = <({int keysym, List<int> modifiers})>[];
++  final typed = <String>[];
++
++  void activate() {
++    statusState = const PortalStatus(
++      portalAvailable: true,
++      usable: true,
++      gstReady: true,
++      active: true,
++      input: true,
++      screen: true,
++    );
++  }
++
++  void deactivate() {
++    statusState = const PortalStatus(
++      portalAvailable: true,
++      usable: true,
++      gstReady: true,
++      active: false,
++      input: false,
++      screen: false,
++    );
++  }
++
++  @override
++  Future<PortalStatus> status() async => statusState;
++
++  @override
++  Future<List<PortalStreamInfo>> authorize() async {
++    authorizeCalls++;
++    final error = authorizeError;
++    if (error != null) throw error;
++    activate();
++    return streams;
++  }
++
++  @override
++  Future<PortalCapture> capture(int node) async {
++    captureNodes.add(node);
++    final error = captureError;
++    if (error != null) throw error;
++    return captureResults[node] ?? PortalCapture(png: _png(100, 100), width: 100, height: 100);
++  }
++
++  @override
++  Future<void> pointer(int node, double x, double y) async => pointers.add((node: node, x: x, y: y));
++
++  @override
++  Future<void> click(int node, double x, double y, {required int button, required int count}) async {
++    final error = clickError;
++    if (error != null) throw error;
++    clicks.add((node: node, x: x, y: y, button: button, count: count));
++  }
++
++  @override
++  Future<void> hold(int node, double x, double y, {required int button, required int durationMs}) async =>
++      holds.add((node: node, x: x, y: y, button: button, durationMs: durationMs));
++
++  @override
++  Future<void> scroll(int node, double x, double y, int axis, int steps) async =>
++      scrolls.add((node: node, x: x, y: y, axis: axis, steps: steps));
++
++  @override
++  Future<void> drag(int node, double fromX, double fromY, double toX, double toY, int durationMs) async =>
++      drags.add((node: node, fromX: fromX, fromY: fromY, toX: toX, toY: toY, durationMs: durationMs));
++
++  @override
++  Future<void> key(int keysym, List<int> modifiers) async => keys.add((keysym: keysym, modifiers: modifiers));
++
++  @override
++  Future<void> typeText(String text) async => typed.add(text);
++
++  @override
++  Future<void> dispose() async {
++    disposed = true;
++  }
++}
++
++const _monitor = PortalStreamInfo(
++  node: 10,
++  id: 'mon-a',
++  sourceType: 1,
++  hasPosition: true,
++  positionX: 0,
++  positionY: 0,
++  logicalWidth: 800,
++  logicalHeight: 600,
++  pixelWidth: 1600,
++  pixelHeight: 1200,
++);
++
++const _secondMonitor = PortalStreamInfo(
++  node: 20,
++  id: 'mon-b',
++  sourceType: 1,
++  hasPosition: true,
++  positionX: 820,
++  positionY: 0,
++  logicalWidth: 400,
++  logicalHeight: 300,
++  pixelWidth: 400,
++  pixelHeight: 300,
++);
++
++const _window = PortalStreamInfo(
++  node: 30,
++  id: 'win-a',
++  sourceType: 2,
++  hasPosition: false,
++  positionX: 0,
++  positionY: 0,
++  logicalWidth: 320,
++  logicalHeight: 240,
++  pixelWidth: 640,
++  pixelHeight: 480,
++);
++
++Future<WaylandDesktopBackend> _authorized(FakePortalBridge bridge, List<PortalStreamInfo> streams) async {
++  bridge.streams = streams;
++  final backend = WaylandDesktopBackend(bridge);
++  final permissions = await backend.requestPermissions();
++  expect(permissions.canInput, isTrue);
++  expect(permissions.canCapture, isTrue);
++  return backend;
++}
++
++Matcher _exception(String code) => throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', code));
++
++void main() {
++  group('WaylandDesktopBackend authorization', () {
++    test('requires explicit portal authorization', () async {
++      final bridge = FakePortalBridge();
++      final backend = WaylandDesktopBackend(bridge);
++      final permissions = await backend.permissions();
++      expect(permissions.session, 'wayland');
++      expect(permissions.input, DesktopPermissionState.notDetermined);
++      expect(permissions.screen, DesktopPermissionState.notDetermined);
++      expect(permissions.accessibility, DesktopPermissionState.unsupported);
++      expect(permissions.treeAvailable, isFalse);
++      expect(permissions.notes.join(' '), contains('permissions(request:true)'));
++
++      await expectLater(backend.displays(), _exception('permission-required'));
++      await expectLater(backend.windows(), _exception('permission-required'));
++      await expectLater(backend.capture(const DesktopRect(0, 0, 100, 100)), _exception('permission-required'));
++      await expectLater(backend.click(const Offset(10, 10)), _exception('permission-required'));
++      expect(bridge.authorizeCalls, 0);
++      await backend.dispose();
++    });
++
++    test('authorizes one portal session and exposes selected streams only', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor, _secondMonitor, _window];
++      final backend = WaylandDesktopBackend(bridge);
++      final permissions = await backend.requestPermissions();
++      expect(permissions.input, DesktopPermissionState.granted);
++      expect(permissions.screen, DesktopPermissionState.granted);
++      expect(bridge.authorizeCalls, 1);
++
++      final displays = await backend.displays();
++      expect(displays.map((display) => display.id), ['d10', 'd20']);
++      expect(displays.first.primary, isTrue);
++      expect(displays.first.bounds.x, 0);
++      expect(displays.last.bounds.x, 820);
++      expect(displays.first.pixelWidth, 1600);
++
++      final windows = await backend.windows();
++      expect(windows.single.id, 'w30');
++      expect(windows.single.bounds.y, 632);
++      expect(windows.single.bounds.width, 320);
++      expect(windows.single.hasTree, isFalse);
++      expect(windows.single.accessibilityNote, contains('当前焦点'));
++      await backend.dispose();
++    });
++
++    test('cancelled and timed-out consent are reported as denied without throwing', () async {
++      for (final code in ['portal-cancelled', 'portal-timeout']) {
++        final bridge = FakePortalBridge();
++        bridge.authorizeError = DesktopControlException(code, '授权未完成');
++        final backend = WaylandDesktopBackend(bridge);
++        final permissions = await backend.requestPermissions();
++        expect(permissions.input, DesktopPermissionState.denied);
++        expect(permissions.screen, DesktopPermissionState.denied);
++        expect(permissions.notes.join(' '), contains('授权未完成'));
++        expect(permissions.notes.join(' '), contains('permissions(request:true)'));
++        expect(bridge.authorizeCalls, 1);
++        final after = await backend.permissions();
++        expect(after.screen, DesktopPermissionState.notDetermined);
++        await backend.dispose();
++      }
++    });
++
++    test('cancelled authorization can be requested again', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_window];
++      bridge.authorizeError = const DesktopControlException('portal-cancelled', '取消');
++      final backend = WaylandDesktopBackend(bridge);
++      await backend.requestPermissions();
++      expect(bridge.authorizeCalls, 1);
++      bridge.authorizeError = null;
++      final retried = await backend.requestPermissions();
++      expect(retried.canInput, isTrue);
++      expect(bridge.authorizeCalls, 2);
++      expect((await backend.windows()).single.id, 'w30');
++      await backend.dispose();
++    });
++  });
++
++  group('WaylandDesktopBackend capture', () {
++    test('captures the selected stream and crops a requested sub-region', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor, _secondMonitor, _window];
++      bridge.captureResults[10] = PortalCapture(png: _png(1600, 1200), width: 1600, height: 1200);
++      final backend = await _authorized(bridge, bridge.streams);
++      final displays = await backend.displays();
++
++      final full = await backend.capture(displays.first.bounds);
++      expect(full.width, 1600);
++      expect(full.height, 1200);
++
++      final part = await backend.capture(const DesktopRect(10, 20, 100, 50));
++      expect(part.width, 200);
++      expect(part.height, 100);
++      expect(bridge.captureNodes, [10, 10]);
++      await backend.dispose();
++    });
++
++    test('captures a selected window by id and rejects unknown targets', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor, _window];
++      bridge.captureResults[30] = PortalCapture(png: _png(640, 480), width: 640, height: 480);
++      final backend = await _authorized(bridge, bridge.streams);
++      final window = (await backend.windows()).single;
++
++      final captured = await backend.capture(window.bounds, windowId: window.id);
++      expect(captured.width, 640);
++      expect(captured.height, 480);
++      expect(bridge.captureNodes, [30]);
++
++      await expectLater(backend.capture(window.bounds, windowId: 'w999'), _exception('window-not-found'));
++      await expectLater(backend.capture(const DesktopRect(0, 2000, 100, 100)), _exception('bad-target'));
++      await expectLater(backend.capture(const DesktopRect(0, 0, 1000, 100)), _exception('unsupported'));
++      await backend.dispose();
++    });
++
++    test('portal capture failure is surfaced', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor];
++      bridge.captureError = const DesktopControlException('capture-failed', '没有画面');
++      final backend = await _authorized(bridge, bridge.streams);
++      await expectLater(backend.capture(const DesktopRect(0, 0, 800, 600)), _exception('capture-failed'));
++      await backend.dispose();
++    });
++  });
++
++  group('WaylandDesktopBackend input', () {
++    test('maps global points to the containing stream in logical coordinates', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor, _secondMonitor, _window]);
++
++      await backend.pointerMove(const Offset(850, 10));
++      expect(bridge.pointers.single, (node: 20, x: 30.0, y: 10.0));
++
++      await backend.click(const Offset(100, 100));
++      await backend.click(const Offset(100, 100), button: DesktopClickButton.right);
++      await backend.click(const Offset(100, 100), button: DesktopClickButton.middle, count: 2);
++      expect(bridge.clicks[0], (node: 10, x: 100.0, y: 100.0, button: 0x110, count: 1));
++      expect(bridge.clicks[1].button, 0x111);
++      expect(bridge.clicks[2].button, 0x112);
++      expect(bridge.clicks[2].count, 2);
++
++      await backend.click(const Offset(10, 640));
++      expect(bridge.clicks.last.node, 30);
++      expect(bridge.clicks.last.x, 10.0);
++      expect(bridge.clicks.last.y, 8.0);
++      await backend.dispose();
++    });
++
++    test('maps scroll axes and signed discrete steps', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor]);
++      await backend.scroll(const Offset(50, 50), DesktopScrollDirection.up, amount: 3);
++      await backend.scroll(const Offset(50, 50), DesktopScrollDirection.down, amount: 12);
++      await backend.scroll(const Offset(50, 50), DesktopScrollDirection.left, amount: 2);
++      await backend.scroll(const Offset(50, 50), DesktopScrollDirection.right, amount: 5);
++      expect(bridge.scrolls, [
++        (node: 10, x: 50.0, y: 50.0, axis: 0, steps: -3),
++        (node: 10, x: 50.0, y: 50.0, axis: 0, steps: 12),
++        (node: 10, x: 50.0, y: 50.0, axis: 1, steps: -2),
++        (node: 10, x: 50.0, y: 50.0, axis: 1, steps: 5),
++      ]);
++      await backend.dispose();
++    });
++
++    test('drag stays within one stream and hold passes the button and duration', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor, _secondMonitor]);
++      await backend.drag(const Offset(10, 20), const Offset(300, 200), duration: const Duration(milliseconds: 500));
++      expect(bridge.drags.single, (node: 10, fromX: 10.0, fromY: 20.0, toX: 300.0, toY: 200.0, durationMs: 500));
++
++      await expectLater(backend.drag(const Offset(10, 10), const Offset(850, 10)), _exception('unsupported'));
++      await backend.hold(
++        const Offset(10, 10),
++        button: DesktopClickButton.right,
++        duration: const Duration(milliseconds: 800),
++      );
++      expect(bridge.holds.single, (node: 10, x: 10.0, y: 10.0, button: 0x111, durationMs: 800));
++      await backend.dispose();
++    });
++
++    test('maps key combinations and text to the portal keyboard', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor]);
++      await backend.key('ctrl+shift+t');
++      expect(bridge.keys.single.keysym, 0x74);
++      expect(bridge.keys.single.modifiers, [0xffe3, 0xffe1]);
++
++      await backend.key('ctrl++');
++      expect(bridge.keys.last.keysym, 0x2b);
++      expect(bridge.keys.last.modifiers, [0xffe3]);
++
++      await backend.key('F12');
++      expect(bridge.keys.last.keysym, 0xffc9);
++      expect(bridge.keys.last.modifiers, isEmpty);
++
++      await backend.typeText('héllo\n');
++      expect(bridge.typed.single, 'héllo\n');
++
++      await expectLater(backend.key('notakey'), _exception('bad-argument'));
++      expect(bridge.keys.length, 3);
++      await backend.dispose();
++    });
++
++    test('outside points are rejected before calling the portal', () async {
++      final bridge = FakePortalBridge();
++      final backend = await _authorized(bridge, [_monitor]);
++      await expectLater(backend.pointerMove(const Offset(-1, 0)), _exception('outside-bounds'));
++      expect(bridge.pointers, isEmpty);
++      await backend.dispose();
++    });
++  });
++
++  group('WaylandDesktopBackend session lifecycle', () {
++    test('a closed session is not reopened implicitly', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor];
++      final backend = await _authorized(bridge, bridge.streams);
++      bridge.deactivate();
++      final permissions = await backend.permissions();
++      expect(permissions.input, DesktopPermissionState.notDetermined);
++      expect(permissions.screen, DesktopPermissionState.notDetermined);
++      await expectLater(backend.click(const Offset(10, 10)), _exception('permission-required'));
++      expect(bridge.clicks, isEmpty);
++      expect(bridge.authorizeCalls, 1);
++
++      final retried = await backend.requestPermissions();
++      expect(retried.canInput, isTrue);
++      expect(bridge.authorizeCalls, 2);
++      await backend.dispose();
++    });
++
++    test('a helper no-session error becomes permission-required and clears the layout', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor];
++      final backend = await _authorized(bridge, bridge.streams);
++      bridge.clickError = const DesktopControlException('no-session', '会话已关闭');
++      await expectLater(backend.click(const Offset(10, 10)), _exception('permission-required'));
++      bridge.clickError = null;
++      // The fake still reports active, so the backend refreshes its stream
++      // layout through the already-authorized portal session.
++      await backend.click(const Offset(10, 10));
++      expect(bridge.authorizeCalls, 2);
++      await backend.dispose();
++    });
++
++    test('window-only sessions have no displays and target windows directly', () async {
++      final bridge = FakePortalBridge();
++      bridge.captureResults[30] = PortalCapture(png: _png(640, 480), width: 640, height: 480);
++      final backend = await _authorized(bridge, [_window]);
++      expect(await backend.displays(), isEmpty);
++      final windows = await backend.windows();
++      expect(windows.single.displayId, 'portal');
++      final captured = await backend.capture(windows.single.bounds, windowId: windows.single.id);
++      expect(captured.width, 640);
++      await backend.click(const Offset(5, 6));
++      expect(bridge.clicks.single, (node: 30, x: 5.0, y: 6.0, button: 0x110, count: 1));
++      await backend.dispose();
++    });
++
++    test('dispose closes the helper and rejects later calls', () async {
++      final bridge = FakePortalBridge();
++      bridge.streams = [_monitor];
++      final backend = await _authorized(bridge, bridge.streams);
++      await backend.dispose();
++      expect(bridge.disposed, isTrue);
++      await expectLater(backend.permissions(), _exception('unsupported'));
++      await backend.dispose();
++      expect(bridge.disposed, isTrue);
++    });
++  });
++}
+diff --git a/app/test/desktop/control/wayland_keys_test.dart b/app/test/desktop/control/wayland_keys_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..331ffadcd180add1d1a7dee8da6897f9427c947e
+--- /dev/null
++++ b/app/test/desktop/control/wayland_keys_test.dart
+@@ -0,0 +1,42 @@
++import 'package:dsh_app/desktop/control/wayland_keys.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test('maps printable characters and the X11 Unicode range', () {
++    expect(keysymForToken('a'), 0x61);
++    expect(keysymForToken('A'), 0x41);
++    expect(keysymForToken('+'), 0x2b);
++    expect(keysymForToken('你'), 0x01000000 | 0x4f60);
++  });
++
++  test('maps named keys and function keys', () {
++    expect(keysymForToken('Return'), 0xff0d);
++    expect(keysymForToken('Escape'), 0xff1b);
++    expect(keysymForToken('BackSpace'), 0xff08);
++    expect(keysymForToken('Page_Up'), 0xff55);
++    expect(keysymForToken('space'), 0x20);
++    expect(keysymForToken('F1'), 0xffbe);
++    expect(keysymForToken('F12'), 0xffc9);
++    expect(keysymForToken('Control_L'), 0xffe3);
++    expect(keysymForToken('Super_L'), 0xffeb);
++  });
++
++  test('splits combinations into the main keysym and modifiers', () {
++    final combo = keysymsForCombination('ctrl+shift+t');
++    expect(combo.keysym, 0x74);
++    expect(combo.modifiers, [0xffe3, 0xffe1]);
++
++    final plus = keysymsForCombination('control++');
++    expect(plus.keysym, 0x2b);
++    expect(plus.modifiers, [0xffe3]);
++
++    final enter = keysymsForCombination('alt+enter');
++    expect(enter.keysym, 0xff0d);
++    expect(enter.modifiers, [0xffe9]);
++  });
++
++  test('rejects unknown named keys', () {
++    expect(() => keysymForToken('notakey'), throwsFormatException);
++    expect(() => keysymsForCombination('ctrl+notakey'), throwsFormatException);
++  });
++}
+diff --git a/app/test/desktop/control/wayland_layout_test.dart b/app/test/desktop/control/wayland_layout_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..168360e76554b27d6c2c53fce55483d1ec4c070e
+--- /dev/null
++++ b/app/test/desktop/control/wayland_layout_test.dart
+@@ -0,0 +1,123 @@
++import 'package:dsh_app/desktop/control/wayland_portal.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++const _monitorA = PortalStreamInfo(
++  node: 10,
++  id: 'mon-a',
++  sourceType: 1,
++  hasPosition: true,
++  positionX: 0,
++  positionY: 0,
++  logicalWidth: 800,
++  logicalHeight: 600,
++  pixelWidth: 1600,
++  pixelHeight: 1200,
++);
++
++const _monitorB = PortalStreamInfo(
++  node: 20,
++  id: 'mon-b',
++  sourceType: 1,
++  hasPosition: true,
++  positionX: 820,
++  positionY: 0,
++  logicalWidth: 400,
++  logicalHeight: 300,
++  pixelWidth: 400,
++  pixelHeight: 300,
++);
++
++const _windowA = PortalStreamInfo(
++  node: 30,
++  id: 'win-a',
++  sourceType: 2,
++  hasPosition: false,
++  positionX: 0,
++  positionY: 0,
++  logicalWidth: 320,
++  logicalHeight: 240,
++  pixelWidth: 640,
++  pixelHeight: 480,
++);
++
++void main() {
++  test('monitors keep reported positions and windows get virtual rects below them', () {
++    final layout = buildWaylandPortalLayout([_monitorA, _monitorB, _windowA]);
++    expect(layout.displays.map((display) => display.id), ['d10', 'd20']);
++    expect(layout.displays.first.primary, isTrue);
++    expect(layout.displays.last.primary, isFalse);
++    expect(layout.displays.first.bounds.x, 0);
++    expect(layout.displays.last.bounds.x, 820);
++    expect(layout.displays.first.pixelWidth, 1600);
++    expect(layout.displays.first.pixelHeight, 1200);
++    expect(layout.displays.first.name, '显示器 mon-a');
++
++    final window = layout.windows.single;
++    expect(window.id, 'w30');
++    expect(window.displayId, 'd10');
++    expect(window.bounds.x, 0);
++    expect(window.bounds.y, 632);
++    expect(window.bounds.width, 320);
++    expect(window.bounds.height, 240);
++    expect(window.hasTree, isFalse);
++    expect(window.accessibilityNote, contains('当前焦点'));
++
++    final placement = layout.placementForPoint(10, 640);
++    expect(placement, isNotNull);
++    expect(placement!.stream.node, 30);
++    expect(layout.placementForPoint(800, 500), isNull);
++  });
++
++  test('monitors without a complete set of positions fall back to a row layout', () {
++    const noPosition = PortalStreamInfo(
++      node: 11,
++      id: 'mon-a',
++      sourceType: 1,
++      hasPosition: false,
++      positionX: 0,
++      positionY: 0,
++      logicalWidth: 800,
++      logicalHeight: 600,
++      pixelWidth: 800,
++      pixelHeight: 600,
++    );
++    const second = PortalStreamInfo(
++      node: 21,
++      id: 'mon-b',
++      sourceType: 1,
++      hasPosition: false,
++      positionX: 0,
++      positionY: 0,
++      logicalWidth: 400,
++      logicalHeight: 300,
++      pixelWidth: 400,
++      pixelHeight: 300,
++    );
++    final layout = buildWaylandPortalLayout([noPosition, second, _windowA]);
++    expect(layout.displays.first.bounds.x, 0);
++    expect(layout.displays.last.bounds.x, 816);
++    expect(layout.windows.single.bounds.x, 0);
++    expect(layout.windows.single.bounds.y, 632);
++  });
++
++  test('a session with only windows has no display and uses a portal display id', () {
++    final layout = buildWaylandPortalLayout([_windowA]);
++    expect(layout.displays, isEmpty);
++    expect(layout.hasMonitors, isFalse);
++    expect(layout.hasWindows, isTrue);
++    final window = layout.windows.single;
++    expect(window.displayId, 'portal');
++    expect(window.bounds.x, 0);
++    expect(window.bounds.y, 0);
++    final placement = layout.placementForPoint(5, 5);
++    expect(placement!.stream.node, 30);
++  });
++
++  test('empty portal selections produce an empty layout', () {
++    final layout = buildWaylandPortalLayout(const []);
++    expect(layout.placements, isEmpty);
++    expect(layout.displays, isEmpty);
++    expect(layout.windows, isEmpty);
++    expect(layout.placementForPoint(0, 0), isNull);
++  });
++}
+diff --git a/app/test/desktop/control/wayland_payload_test.dart b/app/test/desktop/control/wayland_payload_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c2229896e2963c8261f7d99533c14ed7764da6d
+--- /dev/null
++++ b/app/test/desktop/control/wayland_payload_test.dart
+@@ -0,0 +1,88 @@
++import 'dart:convert';
++import 'dart:typed_data';
++
++import 'package:dsh_app/desktop/control/control_types.dart';
++import 'package:dsh_app/desktop/control/wayland_portal_process.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++String _b64(String text) => base64.encode(utf8.encode(text));
++
++void main() {
++  test('parses the helper status payload and its base64 note', () {
++    final status = parsePortalStatusPayload(
++      'portal=1\nusable=1\ngst=1\nsession=1\ninput=1\nscreen=0\nnote=${_b64('会话已建立')}\n',
++    );
++    expect(status.portalAvailable, isTrue);
++    expect(status.usable, isTrue);
++    expect(status.gstReady, isTrue);
++    expect(status.active, isTrue);
++    expect(status.input, isTrue);
++    expect(status.screen, isFalse);
++    expect(status.note, '会话已建立');
++  });
++
++  test('tolerates a missing or malformed status note', () {
++    expect(parsePortalStatusPayload('portal=0\n').note, '');
++    expect(parsePortalStatusPayload('portal=0\nnote=@@@\n').note, '');
++  });
++
++  test('parses stream metadata including base64 ids and optional position', () {
++    final streams = parsePortalStreamPayload(
++      'note=${_b64('ok')}\n'
++      'stream\t10\t${_b64('mon-a')}\t1\t1\t0\t0\t1\t800\t600\t1600\t1200\n'
++      'stream\t20\t${_b64('win-b')}\t2\t0\t0\t0\t1\t320\t240\t640\t480\n',
++    );
++    expect(streams, hasLength(2));
++    expect(streams[0].node, 10);
++    expect(streams[0].id, 'mon-a');
++    expect(streams[0].isMonitor, isTrue);
++    expect(streams[0].hasPosition, isTrue);
++    expect(streams[0].logicalWidth, 800);
++    expect(streams[0].pixelWidth, 1600);
++    expect(streams[1].node, 20);
++    expect(streams[1].id, 'win-b');
++    expect(streams[1].isWindow, isTrue);
++    expect(streams[1].hasPosition, isFalse);
++    expect(streams[1].logicalHeight, 240);
++  });
++
++  test('rejects malformed stream payloads', () {
++    expect(
++      () => parsePortalStreamPayload('stream\t10\t${_b64('x')}\t1\n'),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'portal-failed')),
++    );
++    expect(
++      () => parsePortalStreamPayload('stream\t10\t${_b64('x')}\t1\t0\t0\t0\t1\t0\t600\t800\t600\n'),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++  });
++
++  test('parses a PNG from capture payload and validates it', () {
++    final png = Uint8List.fromList([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
++    final capture = parsePortalCapturePayload(['64', '48', base64.encode(png)]);
++    expect(capture.width, 64);
++    expect(capture.height, 48);
++    expect(capture.png, png);
++
++    expect(
++      () => parsePortalCapturePayload([
++        '64',
++        '48',
++        base64.encode([1, 2, 3]),
++      ]),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++    expect(
++      () => parsePortalCapturePayload(['64', '48', '@@@']),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++    expect(
++      () => parsePortalCapturePayload(['not-a-width', '48', base64.encode(png)]),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++    expect(
++      () => parsePortalCapturePayload(const []),
++      throwsA(isA<DesktopControlException>().having((error) => error.code, 'code', 'capture-failed')),
++    );
++  });
++}
+diff --git a/docs/design/desktop.md b/docs/design/desktop.md
+index a6273a218fd352c58b538ecb6d9d654497367399..e4467066aef511bbb8b960dc75382a0859b4d89d 100644
+--- a/docs/design/desktop.md
++++ b/docs/design/desktop.md
+@@ -180,13 +180,18 @@ Linux 桌面端与 Windows 共用 `app/lib/desktop/`、独立 Agent 主机和 No
+ 
+ 桌面版把系统级键鼠与屏幕观察暴露给 Agent，工具清单固定为 `permissions`、`windows`、`screen`、`tap`、`type`、`key`、`scroll`、`drag`。应用启动时在回环地址上启动桥，并把端点与随机令牌写入 `$DSH_HOME/dsh-go/desktop.json`（未设置 `DSH_HOME` 时为 `~/.dsh/dsh-go/desktop.json`，目录 0700、文件 0600）；agent-host 始终向会话挂载名为 `desktop` 的 stdio MCP 服务，每次调用重新读取发现文件，因此应用晚启动或重启后无需重开会话，应用关闭时工具列表保持不变，调用会提示先启动桌面端。令牌只放在 `Authorization` 头中，不写入命令行、日志或工具列表；转发端只接受 `http://127.0.0.1:<port>/call`，拒绝重定向、查询参数和凭据。
+ 
+-**支持范围**：Linux X11 与 XWayland 下的 X11 窗口可用；纯 Wayland 会话（没有 `DISPLAY`）明确返回不支持，原生 Wayland 窗口不受控。macOS 已实现 CoreGraphics / AXUIElement 后端，但尚无真机验证。Windows 目前返回不支持。Linux 的输入经 XTest 注入，窗口与显示器经 EWMH/XRandR 读取，元素树经 AT-SPI 读取；macOS 使用 CGEvent、CGWindowList、AXUIElement 与 `screencapture` 回退。锁屏、登录界面、系统安全桌面和受保护的全屏应用不由桌面控制接管，也不能绕过。
++**支持范围**：Linux X11 会话继续使用 X11/AT-SPI 后端（输入经 XTest，窗口与显示器经 EWMH/XRandR，元素树经 AT-SPI）。Wayland 会话通过 `xdg-desktop-portal` 的 RemoteDesktop + ScreenCast 接口支持纯 Wayland 和原生 Wayland 窗口：用户在系统对话框中授权键盘、指针以及要共享的显示器和/或窗口；portal 只暴露这些流，不提供全局窗口枚举、窗口激活或无障碍元素树。Wayland 会话中优先使用 portal；portal 不可用而会话仍有 X11 `DISPLAY` 时回退到 X11/XWayland 窗口控制，并在权限说明中标出回退原因。没有可用 portal、也没有 `DISPLAY` 的纯 Wayland 会话返回不支持。portal 模式下 XWayland 应用属于选中显示器/窗口的画面，可被截图和按坐标操作，但不会作为独立 X11 窗口出现在 `windows` 中。macOS 已实现 CoreGraphics / AXUIElement 后端，但尚无真机验证。Windows 目前返回不支持。锁屏、登录界面、系统安全桌面和受保护的全屏应用不由桌面控制接管，也不能绕过。
+ 
+-**观察与坐标**：`screen` 返回观察编号 `observation`、编号元素与坐标信息；`image:true` 才附带 PNG 截图，`grid:true` 可叠加网格。`x`/`y` 是本次观察图像的像素坐标，映射到桌面坐标时按 `imageWidth / bounds.width`、`imageHeight / bounds.height` 换算；元素中心和窗口/显示器范围也按同一比例映射。动作必须带当前观察编号，动作后该观察被消耗并返回新观察；观察最多保留 8 个，有元素树时 90 秒过期，只有截图时 30 秒过期。`screen` 未指定目标时优先当前活动窗口，否则主显示器。
++**观察与坐标**：`screen` 返回观察编号 `observation`、编号元素与坐标信息；`image:true` 才附带 PNG 截图，`grid:true` 可叠加网格。`x`/`y` 是本次观察图像的像素坐标，映射到桌面坐标时按 `imageWidth / bounds.width`、`imageHeight / bounds.height` 换算；元素中心和窗口/显示器范围也按同一比例映射。动作必须带当前观察编号，动作后该观察被消耗并返回新观察；观察最多保留 8 个，有元素树时 90 秒过期，只有截图时 30 秒过期。`screen` 未指定目标时优先当前活动窗口，否则主显示器。Wayland portal 没有活动窗口信息：有显示器流时默认主显示器（第一个选中的显示器），只选择了窗口时默认第一个共享窗口；`windows` 只列出用户本次选择共享的窗口。portal 不提供窗口在合成器中的位置，窗口的 `bounds` 由工具虚拟排列（显示器保留 portal 的位置，窗口放在显示器区域下方）；输入按所在流的逻辑坐标换算。窗口流没有逻辑尺寸时用首帧像素尺寸估算，因此 HiDPI/缩放下窗口坐标可能偏差。
+ 
+ **回退链**：`tap` 按 id 时优先执行元素的语义动作（依次尝试 click、press、activate、toggle、open、select），没有可用动作或执行失败才回退到元素中心坐标；`double`、`right`、`long` 直接走对应坐标手势。`type` 按 id 时优先用无障碍接口直接设置文本，不可用才激活窗口、点击输入框、替换焦点文本并键入；不带 `observation` 时输入到当前焦点，因此无法判断焦点是否为密码框，敏感内容应让用户自己输入。已识别的密码框拒绝读值、拒绝 `type`/`setText`，也不会建议不存在的转交工具。`key`、`scroll`、`drag` 需要当前观察；`key` 带观察时先激活该窗口。`scroll` 的 `amount` 会被夹在 1–20，`drag` 的 `duration_ms` 会被夹在 50–5000。
+ 
+-**权限**：`permissions` 查询平台、会话、输入、屏幕录制与辅助功能/元素树状态，`request:true` 才按系统能力发起申请。Linux X11 通常无需授权；Wayland 不支持。macOS 需要「辅助功能」权限（输入事件、AX 元素树与窗口激活）和「屏幕录制」权限（截图）；未授权时仍可查询状态并按提示让用户在系统设置中开启，`screen` 无屏幕录制权限会失败，元素树不可用时自动退回截图加坐标。
++**权限**：`permissions` 查询平台、会话、输入、屏幕录制与辅助功能/元素树状态，`request:true` 才按系统能力发起申请。Linux X11 通常无需授权；Wayland 未授权时输入和屏幕录制都是 `notDetermined`，只有 `permissions(request:true)` 才会打开 portal 授权对话框。用户取消或等待超时返回 `denied`/`notDetermined` 并说明原因；portal 会话被系统关闭后，后续截图与输入返回 `permission-required`，必须再次显式请求授权，不会静默重开。portal 模式没有无障碍元素树（`unsupported`），`activateWindow` 不做任何操作。macOS 需要「辅助功能」权限（输入事件、AX 元素树与窗口激活）和「屏幕录制」权限（截图）；未授权时仍可查询状态并按提示让用户在系统设置中开启，`screen` 无屏幕录制权限会失败，元素树不可用时自动退回截图加坐标。
++
++**Wayland 实现**：`app/linux/desktop_portal_helper.c` 编译为随应用发布的 `desktop_portal_helper`，由 `app/lib/desktop/control/wayland_portal_process.dart` 以行协议启动；`wayland_backend.dart` 负责流布局和桌面接口，`wayland_portal.dart` 保存流/布局模型。辅助进程创建一个 RemoteDesktop 会话：`SelectDevices` 请求 keyboard|pointer，`ScreenCast.SelectSources` 请求 monitor|window、multiple，并优先请求 embedded cursor（门户未提供时回退到 hidden 或 metadata），随后 `Start`。截图使用 `ScreenCast.OpenPipeWireRemote` 返回的 fd 和 GStreamer `pipewiresrc` 取一帧 PNG（`videoconvert`/`pngenc`/`appsink`）；输入直接调用 `NotifyPointerMotionAbsolute`（带流节点）、`NotifyPointerButton`（evdev 按钮码）、`NotifyPointerAxisDiscrete` 和 `NotifyKeyboardKeysym`，不启用 `ConnectToEIS`。每次需要截图都重新打开 PipeWire remote 并只取首帧。
++
++**Wayland 构建与运行依赖**：构建 bundle 需要 `libglib2.0-dev`、`libgstreamer1.0-dev`、`libgstreamer-plugins-base1.0-dev`（供 GIO 与 GStreamer 的编译头文件和 pkg-config 模块）；运行时需要 GStreamer 运行库及 `pipewiresrc`、`videoconvert`、`pngenc`、`appsink` 插件（Ubuntu 对应 `gstreamer1.0-pipewire`、`gstreamer1.0-plugins-base`、`gstreamer1.0-plugins-good` 等），以及提供 RemoteDesktop/ScreenCast 的 portal 后端。AppImage 不内带这些系统运行库，需要宿主安装；官方 `tooling/build-desktop-linux.sh` 会检查编译依赖并把辅助进程放进包内。CMake 在缺少 GStreamer/GIO 开发依赖时仍可构建仅 X11 的应用（不生成辅助进程）；运行时缺少插件或 portal 不会静默成功：纯 Wayland 返回不支持，有 `DISPLAY` 时回退 X11 并在权限说明中注明。
++
+ 
+ **已知限制**：
+ 
+@@ -195,3 +200,5 @@ Linux 桌面端与 Windows 共用 `app/lib/desktop/`、独立 Agent 主机和 No
+ - 跨应用激活依赖窗口管理器（Linux 的 EWMH 激活、macOS 的 AXRaise/AXFrontmost），部分应用或窗口管理器会拒绝激活；无法激活时动作可能落到原焦点。
+ - 多显示器与缩放：坐标按观察图像尺寸映射，Linux 目前只在单显示器环境实机验证，多显示器的主屏标注与跨屏坐标尚未实机验证；macOS 的 Retina 缩放按 CGDisplay 像素尺寸与 AX 点数换算，同样缺少真机验证。
+ - GTK 滑块等控件的无障碍 Value/动作语义有限，可能需要按坐标拖动；无障碍树只覆盖观察范围内的可见元素，扫描有节点数、深度和时限上限，超出时会标注已截断。
++- Wayland portal 只覆盖用户本次授权选择的屏幕/窗口；不能枚举、激活或读取其他窗口，也没有元素树。窗口的虚拟位置和未知尺寸估算见上。键盘输入发往合成器当前焦点（工具不能强制激活目标窗口），键盘布局、IME/输入法文本、修饰键与滚动方向依赖合成器和 portal 实现；当前未接入 EIS。
++- Wayland 的验证边界：辅助进程的 D-Bus 状态机（授权、取消、超时、会话关闭、输入调用）和 PipeWire/GStreamer 首帧路径已用模拟 portal 与私有 PipeWire 测试（`app/tool/desktop_portal/run.sh`，需要开发依赖与 Python dbus，属于可选集成测试）。已在 KDE Plasma Wayland（KWin）上通过真实门户完成授权和 1920×1080 屏幕首帧抓取；真实桌面上的键盘/鼠标输入行为、窗口流、多显示器/HiDPI、GNOME/其他门户实现尚未完成实机验收。macOS 同样缺少真机验证。
+diff --git a/runtime/agent-host/README.md b/runtime/agent-host/README.md
+index f2a08e540da0dacfce6318a6995e73d30dda838d..fd76a736b1f51e39bd943b3e788cecac06e9b060 100644
+--- a/runtime/agent-host/README.md
++++ b/runtime/agent-host/README.md
+@@ -94,7 +94,10 @@ DSH Go 桌面端。转发脚本每次调用重新读取
+ 读取不到发现文件时返回「DSH Go 桌面端未运行或桌面控制尚未就绪」。
+ 
+ 桌面控制的权限、坐标、回退链和平台限制见
+-[`docs/design/desktop.md`](../../docs/design/desktop.md)。
++[`docs/design/desktop.md`](../../docs/design/desktop.md)。Linux X11/XWayland 使用
++XTest/AT-SPI；同会话存在 Wayland portal 时优先通过 `xdg-desktop-portal`
++请求显式授权并只操作用户选择的屏幕/窗口，portal 不可用且存在 `DISPLAY`
++时回退 X11。
+ 
+ ## 后端来源
+ 

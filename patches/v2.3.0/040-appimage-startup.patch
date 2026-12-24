@@ -1,0 +1,44 @@
+diff --git a/tooling/desktop/AppRun b/tooling/desktop/AppRun
+index 8b0c6d267..ed59523ce 100755
+--- a/tooling/desktop/AppRun
++++ b/tooling/desktop/AppRun
+@@ -19,19 +19,28 @@ if [[ -n "${APPIMAGE:-}" && -n "${HOME:-}" && -x "$BUNDLE/data/node/node" ]]; th
+   fi
+   node_dir="$runtime_dir/node-${node_ver}"
+   node_dst="$node_dir/node"
+-  if [[ ! -x "$node_dst" ]]; then
+-    mkdir -p "$node_dir" 2>/dev/null || true
+-    tmp_node="$node_dir/.node.$$.tmp"
+-    if cp "$BUNDLE/data/node/node" "$tmp_node" 2>/dev/null \
+-      && chmod 0755 "$tmp_node" 2>/dev/null \
+-      && "$tmp_node" --version >/dev/null 2>&1 \
+-      && mv -f "$tmp_node" "$node_dst" 2>/dev/null; then
+-      export DSH_BUNDLED_NODE="$node_dst"
+-    else
+-      rm -f "$tmp_node" 2>/dev/null || true
+-    fi
++  node_failed="$node_dst.failed"
++  if [[ -x "$node_dst" ]]; then
++    export DSH_BUNDLED_NODE="$node_dst"
+   else
++    mkdir -p "$node_dir" 2>/dev/null || true
++    rm -f "$node_failed" 2>/dev/null || true
++    # Stage a large Node binary in the background so the window can open at
++    # once; LocalHost waits for this file after its first frame.
++    (
++      tmp_node="$node_dir/.node.$BASHPID.tmp"
++      if cp "$BUNDLE/data/node/node" "$tmp_node" 2>/dev/null \
++        && chmod 0755 "$tmp_node" 2>/dev/null \
++        && "$tmp_node" --version >/dev/null 2>&1 \
++        && mv -f "$tmp_node" "$node_dst" 2>/dev/null; then
++        rm -f "$node_failed" 2>/dev/null || true
++      else
++        rm -f "$tmp_node" 2>/dev/null || true
++        : > "$node_failed" 2>/dev/null || true
++      fi
++    ) </dev/null >/dev/null 2>&1 &
+     export DSH_BUNDLED_NODE="$node_dst"
++    export DSH_BUNDLED_NODE_PENDING=1
+   fi
+ fi
+ 
