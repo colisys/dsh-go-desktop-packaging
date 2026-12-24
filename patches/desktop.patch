@@ -6106,7 +6106,7 @@ index 309315cb2..58a7b561a 100644
  # === Installation ===
  # By default, "installing" just makes a relocatable bundle in the build
 diff --git a/app/linux/runner/my_application.cc b/app/linux/runner/my_application.cc
-index e7b14577b..db2bbbbf3 100644
+index e7b14577b..38012ec93 100644
 --- a/app/linux/runner/my_application.cc
 +++ b/app/linux/runner/my_application.cc
 @@ -1,6 +1,9 @@
@@ -6147,7 +6147,7 @@ index e7b14577b..db2bbbbf3 100644
      return;
    }
    g_autoptr(GError) error = nullptr;
-@@ -95,16 +107,303 @@ void load_window_icon(GtkWindow* window) {
+@@ -95,16 +107,319 @@ void load_window_icon(GtkWindow* window) {
    }
  }
  
@@ -6386,7 +6386,6 @@ index e7b14577b..db2bbbbf3 100644
 +  GtkWindow* splash = GTK_WINDOW(
 +      gtk_application_window_new(GTK_APPLICATION(self)));
 +  gtk_window_set_title(splash, kWindowTitle);
-+  gtk_window_set_decorated(splash, FALSE);
 +  gtk_window_set_resizable(splash, FALSE);
 +  gtk_window_set_default_size(splash, 300, 210);
 +  gtk_window_set_position(splash, GTK_WIN_POS_CENTER);
@@ -6395,15 +6394,32 @@ index e7b14577b..db2bbbbf3 100644
 +  gtk_window_set_skip_taskbar_hint(splash, TRUE);
 +  gtk_window_set_skip_pager_hint(splash, TRUE);
 +  gtk_window_set_type_hint(splash, GDK_WINDOW_TYPE_HINT_SPLASHSCREEN);
++  // An empty custom titlebar keeps GTK in charge of the surface (so the
++  // compositor does not add its own titlebar) without drawing any chrome.
++  GtkWidget* titlebar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
++  gtk_widget_set_size_request(titlebar, 0, 0);
++  gtk_widget_show(titlebar);
++  gtk_window_set_titlebar(splash, titlebar);
 +  apply_window_background(splash, backdrop_hex);
++  GtkWidget* fixed = gtk_fixed_new();
++  gtk_widget_set_size_request(fixed, 300, 210);
 +  g_autofree gchar* icon_path = find_app_icon_path();
 +  if (icon_path != nullptr) {
-+    GtkWidget* image = gtk_image_new_from_file(icon_path);
-+    gtk_image_set_pixel_size(GTK_IMAGE(image), 96);
-+    gtk_widget_set_halign(image, GTK_ALIGN_CENTER);
-+    gtk_widget_set_valign(image, GTK_ALIGN_CENTER);
-+    gtk_container_add(GTK_CONTAINER(splash), image);
++    g_autoptr(GError) error = nullptr;
++    g_autoptr(GdkPixbuf) pixbuf =
++        gdk_pixbuf_new_from_file(icon_path, &error);
++    if (pixbuf != nullptr) {
++      g_autoptr(GdkPixbuf) scaled =
++          gdk_pixbuf_scale_simple(pixbuf, 96, 96, GDK_INTERP_BILINEAR);
++      GtkWidget* image = gtk_image_new_from_pixbuf(scaled);
++      gtk_widget_show(image);
++      gtk_fixed_put(GTK_FIXED(fixed), image, 102, 57);
++    } else if (error != nullptr) {
++      g_warning("Failed to load splash icon: %s", error->message);
++    }
 +  }
++  gtk_widget_show(fixed);
++  gtk_container_add(GTK_CONTAINER(splash), fixed);
 +  gtk_widget_show_all(GTK_WIDGET(splash));
 +  self->splash_window = splash;
 +}
@@ -6451,7 +6467,7 @@ index e7b14577b..db2bbbbf3 100644
  // Called when first Flutter frame received.
  static void first_frame_cb(MyApplication* self, FlView* view) {
    // Respect XDG autostart `dsh_go --minimized`: DesktopWindow.init() owns
-@@ -112,7 +411,16 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
+@@ -112,7 +427,16 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
    if (self->start_minimized) {
      return;
    }
@@ -6469,7 +6485,7 @@ index e7b14577b..db2bbbbf3 100644
  }
  
  // Implements GApplication::activate.
-@@ -123,16 +431,23 @@ static void my_application_activate(GApplication* application) {
+@@ -123,16 +447,23 @@ static void my_application_activate(GApplication* application) {
      // Single-instance handoff: a second launch brings the primary window back
      // (including when hidden to the tray) instead of opening a duplicate window
      // that shares and would tear down the same local agent host on quit.
@@ -6499,7 +6515,7 @@ index e7b14577b..db2bbbbf3 100644
  
    // Keep a GtkHeaderBar on GNOME/Wayland so window_manager's
    // TitleBarStyle.hidden hides the bar while preserving CSD shadow and resize
-@@ -172,6 +487,10 @@ static void my_application_activate(GApplication* application) {
+@@ -172,6 +503,10 @@ static void my_application_activate(GApplication* application) {
        prefers_dark_theme() ? kDarkBackdropHex : kLightBackdropHex;
    apply_window_background(window, backdrop_hex);
  
@@ -6510,7 +6526,7 @@ index e7b14577b..db2bbbbf3 100644
    g_autoptr(FlDartProject) project = fl_dart_project_new();
    fl_dart_project_set_dart_entrypoint_arguments(
        project, self->dart_entrypoint_arguments);
-@@ -191,6 +510,14 @@ static void my_application_activate(GApplication* application) {
+@@ -191,6 +526,14 @@ static void my_application_activate(GApplication* application) {
  
    fl_register_plugins(FL_PLUGIN_REGISTRY(view));
  
@@ -6525,7 +6541,7 @@ index e7b14577b..db2bbbbf3 100644
    gtk_widget_grab_focus(GTK_WIDGET(view));
  }
  
-@@ -230,12 +557,15 @@ static void my_application_startup(GApplication* application) {
+@@ -230,12 +573,15 @@ static void my_application_startup(GApplication* application) {
  
  // Implements GApplication::shutdown.
  static void my_application_shutdown(GApplication* application) {
@@ -6541,7 +6557,7 @@ index e7b14577b..db2bbbbf3 100644
    g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
    G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
  }
-@@ -249,13 +579,19 @@ static void my_application_class_init(MyApplicationClass* klass) {
+@@ -249,13 +595,19 @@ static void my_application_class_init(MyApplicationClass* klass) {
    G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
  }
  
