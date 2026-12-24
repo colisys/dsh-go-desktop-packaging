@@ -1,6 +1,6 @@
 diff --git a/app/lib/desktop/control/control_types.dart b/app/lib/desktop/control/control_types.dart
 new file mode 100644
-index 0000000..9b7bc32
+index 000000000..9b7bc32ab
 --- /dev/null
 +++ b/app/lib/desktop/control/control_types.dart
 @@ -0,0 +1,280 @@
@@ -286,7 +286,7 @@ index 0000000..9b7bc32
 +}
 diff --git a/app/lib/desktop/control/desktop_backend.dart b/app/lib/desktop/control/desktop_backend.dart
 new file mode 100644
-index 0000000..42e2b32
+index 000000000..42e2b3289
 --- /dev/null
 +++ b/app/lib/desktop/control/desktop_backend.dart
 @@ -0,0 +1,153 @@
@@ -445,7 +445,7 @@ index 0000000..42e2b32
 +}
 diff --git a/app/lib/desktop/control/desktop_control_host.dart b/app/lib/desktop/control/desktop_control_host.dart
 new file mode 100644
-index 0000000..22a1d69
+index 000000000..22a1d696c
 --- /dev/null
 +++ b/app/lib/desktop/control/desktop_control_host.dart
 @@ -0,0 +1,71 @@
@@ -522,7 +522,7 @@ index 0000000..22a1d69
 +}
 diff --git a/app/lib/desktop/control/desktop_control_server.dart b/app/lib/desktop/control/desktop_control_server.dart
 new file mode 100644
-index 0000000..0a05c4e
+index 000000000..0a05c4e9c
 --- /dev/null
 +++ b/app/lib/desktop/control/desktop_control_server.dart
 @@ -0,0 +1,197 @@
@@ -725,7 +725,7 @@ index 0000000..0a05c4e
 +}
 diff --git a/app/lib/desktop/control/desktop_control_service.dart b/app/lib/desktop/control/desktop_control_service.dart
 new file mode 100644
-index 0000000..85e432c
+index 000000000..85e432c36
 --- /dev/null
 +++ b/app/lib/desktop/control/desktop_control_service.dart
 @@ -0,0 +1,673 @@
@@ -1404,7 +1404,7 @@ index 0000000..85e432c
 +}
 diff --git a/app/lib/desktop/control/linux_backend.dart b/app/lib/desktop/control/linux_backend.dart
 new file mode 100644
-index 0000000..05ff5f8
+index 000000000..05ff5f8fd
 --- /dev/null
 +++ b/app/lib/desktop/control/linux_backend.dart
 @@ -0,0 +1,367 @@
@@ -1777,10 +1777,10 @@ index 0000000..05ff5f8
 +}
 diff --git a/app/lib/desktop/control/linux_ffi.dart b/app/lib/desktop/control/linux_ffi.dart
 new file mode 100644
-index 0000000..25f4b52
+index 000000000..ac17a316d
 --- /dev/null
 +++ b/app/lib/desktop/control/linux_ffi.dart
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,572 @@
 +// FFI bindings for the Linux desktop backend: Xlib/XRandR/XTest for displays,
 +// windows, capture and input, and AT-SPI/GLib for the accessibility tree.
 +// Only loaded on Linux inside the worker isolate.
@@ -1824,6 +1824,24 @@ index 0000000..25f4b52
 +  external int redMask, greenMask, blueMask;
 +  external Pointer<Void> obdata;
 +}
++
++final class XErrorEvent extends Struct {
++  @Int32()
++  external int type;
++  external Pointer<Void> display;
++  @IntPtr()
++  external int resourceId;
++  @IntPtr()
++  external int serial;
++  @Uint8()
++  external int errorCode;
++  @Uint8()
++  external int requestCode;
++  @Uint8()
++  external int minorCode;
++}
++
++int _ignoreXError(Pointer<Void> display, Pointer<XErrorEvent> event) => 0;
 +
 +final class XClientMessageEvent extends Struct {
 +  @Int32()
@@ -2012,6 +2030,31 @@ index 0000000..25f4b52
 +          Int32 Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>),
 +          int Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>)
 +        >('XGetInputFocus');
++    createPixmap = _lib
++        .lookupFunction<
++          IntPtr Function(Pointer<Void>, IntPtr, Uint32, Uint32, Uint32),
++          int Function(Pointer<Void>, int, int, int, int)
++        >('XCreatePixmap');
++    createGC = _lib
++        .lookupFunction<
++          Pointer<Void> Function(Pointer<Void>, IntPtr, IntPtr, Pointer<Void>),
++          Pointer<Void> Function(Pointer<Void>, int, int, Pointer<Void>)
++        >('XCreateGC');
++    copyArea = _lib
++        .lookupFunction<
++          Int32 Function(Pointer<Void>, IntPtr, IntPtr, Pointer<Void>, Int32, Int32, Uint32, Uint32, Int32, Int32),
++          int Function(Pointer<Void>, int, int, Pointer<Void>, int, int, int, int, int, int)
++        >('XCopyArea');
++    freeGC = _lib
++        .lookupFunction<Int32 Function(Pointer<Void>, Pointer<Void>), int Function(Pointer<Void>, Pointer<Void>)>(
++          'XFreeGC',
++        );
++    freePixmap = _lib.lookupFunction<Int32 Function(Pointer<Void>, IntPtr), int Function(Pointer<Void>, int)>(
++      'XFreePixmap',
++    );
++    setErrorHandler = _lib.lookupFunction<Pointer<Void> Function(Pointer<Void>), Pointer<Void> Function(Pointer<Void>)>(
++      'XSetErrorHandler',
++    );
 +  }
 +
 +  final DynamicLibrary _lib = DynamicLibrary.open('libX11.so.6');
@@ -2075,6 +2118,28 @@ index 0000000..25f4b52
 +  late final int Function(Pointer<Void>, int, int, Pointer<IntPtr>, int) changeKeyboardMapping;
 +  late final Pointer<Utf8> Function(Pointer<Void>, int) getAtomName;
 +  late final int Function(Pointer<Void>, Pointer<IntPtr>, Pointer<Int32>) getInputFocus;
++  late final int Function(Pointer<Void>, int, int, int, int) createPixmap;
++  late final Pointer<Void> Function(Pointer<Void>, int, int, Pointer<Void>) createGC;
++  late final int Function(Pointer<Void>, int, int, Pointer<Void>, int, int, int, int, int, int) copyArea;
++  late final int Function(Pointer<Void>, Pointer<Void>) freeGC;
++  late final int Function(Pointer<Void>, int) freePixmap;
++  late final Pointer<Void> Function(Pointer<Void>) setErrorHandler;
++  NativeCallable<IntPtr Function(Pointer<Void>, Pointer<XErrorEvent>)>? _errorHandler;
++
++  /// Installs a non-fatal X11 error handler. Without one, an X error such as
++  /// XGetImage's BadMatch on XWayland has Xlib exit the whole process.
++  /// Only call this on Wayland sessions: GTK stays on Wayland and the worker
++  /// isolate is then the only thread using Xlib.
++  void installErrorHandler() {
++    if (_errorHandler != null) return;
++    final handler = NativeCallable<IntPtr Function(Pointer<Void>, Pointer<XErrorEvent>)>.isolateLocal(
++      _ignoreXError,
++      exceptionalReturn: 0,
++    );
++    handler.keepIsolateAlive = false;
++    _errorHandler = handler;
++    setErrorHandler(handler.nativeFunction.cast<Void>());
++  }
 +}
 +
 +class LinuxXRandR {
@@ -2290,7 +2355,7 @@ index 0000000..25f4b52
 +}
 diff --git a/app/lib/desktop/control/linux_keys.dart b/app/lib/desktop/control/linux_keys.dart
 new file mode 100644
-index 0000000..68c58fe
+index 000000000..68c58fedc
 --- /dev/null
 +++ b/app/lib/desktop/control/linux_keys.dart
 @@ -0,0 +1,59 @@
@@ -2355,10 +2420,10 @@ index 0000000..68c58fe
 +};
 diff --git a/app/lib/desktop/control/linux_worker.dart b/app/lib/desktop/control/linux_worker.dart
 new file mode 100644
-index 0000000..401c27b
+index 000000000..a9ca254fc
 --- /dev/null
 +++ b/app/lib/desktop/control/linux_worker.dart
-@@ -0,0 +1,1535 @@
+@@ -0,0 +1,1559 @@
 +// The Linux worker isolate: X11 windows/displays/capture/input through
 +// Xlib/XRandR/XTest and the accessibility tree through AT-SPI. It runs off the
 +// UI isolate because AT-SPI traversal is synchronous and can be slow.
@@ -2545,10 +2610,15 @@ index 0000000..401c27b
 +    if (dpy == nullptr) {
 +      throw _WorkerError('no-display', '无法打开 X11 显示（DISPLAY=${Platform.environment['DISPLAY'] ?? ''}）。');
 +    }
++    final env = Platform.environment;
++    if ((env['XDG_SESSION_TYPE'] ?? '').toLowerCase() == 'wayland' || (env['WAYLAND_DISPLAY'] ?? '').isNotEmpty) {
++      x11.installErrorHandler();
++    }
 +    root = x11.defaultRootWindow(dpy);
 +    final size = _rootSize();
 +    rootWidth = size.w;
 +    rootHeight = size.h;
++    rootDepth = size.depth;
 +    try {
 +      xrandr = LinuxXRandR();
 +    } catch (_) {
@@ -2600,6 +2670,7 @@ index 0000000..401c27b
 +  late final int root;
 +  late final int rootWidth;
 +  late final int rootHeight;
++  late final int rootDepth;
 +  LinuxXRandR? xrandr;
 +  LinuxXtst? xtst;
 +  LinuxAtspi? atspi;
@@ -2778,7 +2849,7 @@ index 0000000..401c27b
 +    return monitors;
 +  }
 +
-+  ({int x, int y, int w, int h}) _rootSize() {
++  ({int x, int y, int w, int h, int depth}) _rootSize() {
 +    final rootRet = calloc<IntPtr>();
 +    final x = calloc<Int32>();
 +    final y = calloc<Int32>();
@@ -2788,9 +2859,9 @@ index 0000000..401c27b
 +    final depth = calloc<Uint32>();
 +    try {
 +      if (x11.getGeometry(dpy, root, rootRet, x, y, width, height, border, depth) == 0) {
-+        return (x: 0, y: 0, w: 0, h: 0);
++        return (x: 0, y: 0, w: 0, h: 0, depth: 24);
 +      }
-+      return (x: 0, y: 0, w: width.value, h: height.value);
++      return (x: 0, y: 0, w: width.value, h: height.value, depth: depth.value == 0 ? 24 : depth.value);
 +    } finally {
 +      calloc.free(rootRet);
 +      calloc.free(x);
@@ -3156,12 +3227,28 @@ index 0000000..401c27b
 +    if (captureW <= 0 || captureH <= 0) {
 +      throw const _WorkerError('bad-target', '目标区域不在屏幕内。');
 +    }
-+    final image = x11.getImage(dpy, root, left, top, captureW, captureH, -1, 2);
-+    if (image == nullptr) {
-+      throw const _WorkerError('capture-failed', 'XGetImage 失败。');
++    // XWayland refuses XGetImage on the root window (BadMatch). Copy the
++    // region into a pixmap first, which works on both Xorg and XWayland, and
++    // trap X errors so a failed request can never terminate the app.
++    final pixmap = x11.createPixmap(dpy, root, captureW, captureH, rootDepth);
++    if (pixmap == 0) {
++      throw const _WorkerError('capture-failed', '无法创建截图缓冲。');
 +    }
++    final gc = x11.createGC(dpy, pixmap, 0, nullptr);
++    if (gc == nullptr) {
++      x11.freePixmap(dpy, pixmap);
++      throw const _WorkerError('capture-failed', '无法创建截图绘图上下文。');
++    }
++    Pointer<XImage> image = nullptr;
 +    try {
-+      final ximage = image.ref;
++      x11.copyArea(dpy, root, pixmap, gc, left, top, captureW, captureH, 0, 0);
++      image = x11.getImage(dpy, pixmap, 0, 0, captureW, captureH, -1, 2);
++      x11.sync(dpy, 0);
++      if (image == nullptr) {
++        throw const _WorkerError('capture-failed', 'XGetImage 失败。');
++      }
++      final captured = image;
++      final ximage = captured.ref;
 +      final width = ximage.width;
 +      final height = ximage.height;
 +      if (width <= 0 || height <= 0 || ximage.bitsPerPixel < 8 || ximage.bitsPerPixel > 32) {
@@ -3215,7 +3302,9 @@ index 0000000..401c27b
 +      final png = img.encodePng(picture);
 +      return {'png': png, 'width': targetW, 'height': targetH};
 +    } finally {
-+      x11.destroyImage(image);
++      if (image != nullptr) x11.destroyImage(image);
++      x11.freeGC(dpy, gc);
++      x11.freePixmap(dpy, pixmap);
 +    }
 +  }
 +
@@ -3896,7 +3985,7 @@ index 0000000..401c27b
 +}
 diff --git a/app/lib/desktop/control/macos_backend.dart b/app/lib/desktop/control/macos_backend.dart
 new file mode 100644
-index 0000000..dc92684
+index 000000000..dc92684ae
 --- /dev/null
 +++ b/app/lib/desktop/control/macos_backend.dart
 @@ -0,0 +1,738 @@
@@ -4640,7 +4729,7 @@ index 0000000..dc92684
 +};
 diff --git a/app/lib/desktop/control/macos_native.dart b/app/lib/desktop/control/macos_native.dart
 new file mode 100644
-index 0000000..533fd32
+index 000000000..533fd3213
 --- /dev/null
 +++ b/app/lib/desktop/control/macos_native.dart
 @@ -0,0 +1,669 @@
@@ -5313,8 +5402,283 @@ index 0000000..533fd32
 +  @IntPtr()
 +  external int length;
 +}
+diff --git a/app/lib/desktop/local_computer.dart b/app/lib/desktop/local_computer.dart
+index 85093bc1d..26b0954c1 100644
+--- a/app/lib/desktop/local_computer.dart
++++ b/app/lib/desktop/local_computer.dart
+@@ -14,10 +14,10 @@ import 'package:flutter_riverpod/misc.dart' show Override;
+ 
+ import '../l10n/l10n.dart' show appL10n;
+ import '../remote/ssh/agent_host_package.dart';
++import '../startup/startup_phase.dart';
+ import '../state/agent_host_state.dart' show agentHostPackageProvider;
+ import '../state/app_info.dart';
+-import '../state/connection_state.dart'
+-    show HostConnection, thisHostAgentsConnectionProvider, thisHostPlaceProvider;
++import '../state/connection_state.dart' show HostConnection, thisHostAgentsConnectionProvider, thisHostPlaceProvider;
+ import '../state/hosts_state.dart' show HostKind, HostRef, defaultHostProvider;
+ import 'dsh_presence.dart';
+ import 'this_computer.dart';
+@@ -39,7 +39,13 @@ class LocalHostException implements Exception {
+ 
+ /// Where things are on this computer; tests give a temporary home.
+ class LocalHostPlace {
+-  const LocalHostPlace({required this.home, this.bundledNode, this.dataRoot, this.environment = const {}});
++  const LocalHostPlace({
++    required this.home,
++    this.bundledNode,
++    this.bundledNodePending,
++    this.dataRoot,
++    this.environment = const {},
++  });
+ 
+   /// Where `.dsh-go` is.
+   final Directory home;
+@@ -47,6 +53,10 @@ class LocalHostPlace {
+   /// The Node that ships with the app (`<exe dir>/data/node/node`), when it is there.
+   final String? bundledNode;
+ 
++  /// Where AppRun is staging the bundled Node in the background, when it is not
++  /// there yet; host work waits for it after the first frame.
++  final String? bundledNodePending;
++
+   /// Overrides `<home>/.dsh-go/agents`, as `--data` does.
+   final Directory? dataRoot;
+ 
+@@ -83,9 +93,15 @@ class LocalHostPlace {
+   static LocalHostPlace ofThisComputer() {
+     final env = Platform.environment;
+     final home = Directory((Platform.isWindows ? env['USERPROFILE'] : null) ?? env['HOME'] ?? '.');
++    final staged = env['DSH_BUNDLED_NODE']?.trim();
++    final pending =
++        staged != null && staged.isNotEmpty && env['DSH_BUNDLED_NODE_PENDING'] == '1' && !File(staged).existsSync()
++        ? staged
++        : null;
+     return LocalHostPlace(
+       home: home,
+       bundledNode: resolveBundledNode(executablePath: Platform.resolvedExecutable, environment: env),
++      bundledNodePending: pending,
+     );
+   }
+ }
+@@ -139,12 +155,7 @@ class LocalHost {
+     }
+     if (running != null) return running.host;
+     node ??= await _findNode();
+-    final printed = await _node(node, [
+-      _entry(installed),
+-      'start',
+-      '--json',
+-      ..._data,
+-    ], const Duration(seconds: 75));
++    final printed = await _node(node, [_entry(installed), 'start', '--json', ..._data], const Duration(seconds: 75));
+     final lines = const LineSplitter().convert(printed.trim());
+     final started = AgentHostPlace.parse(lines.isEmpty ? null : lines.last);
+     if (started == null || await _answers(started) == null) {
+@@ -180,7 +191,9 @@ class LocalHost {
+       final budget = left();
+       final requestTimeout = budget < minRequest ? minRequest : budget;
+       if (requestTimeout <= Duration.zero) return;
+-      final response = await connection.postJson('/dsh-go/v1/agent-host', const {'action': 'stop'}, timeout: requestTimeout);
++      final response = await connection.postJson('/dsh-go/v1/agent-host', const {
++        'action': 'stop',
++      }, timeout: requestTimeout);
+       wait = response.statusCode == 200 || response.statusCode == 503;
+     } on DshException {
+       return;
+@@ -300,12 +313,30 @@ class LocalHost {
+     return result.stdout as String;
+   }
+ 
++  /// Waits for AppRun's background staging of the bundled Node, if any.
++  Future<String?> _stagedNode() async {
++    final pending = place.bundledNodePending;
++    if (pending == null) return null;
++    final staged = File(pending);
++    final failed = File('$pending.failed');
++    final deadline = DateTime.now().add(const Duration(seconds: 180));
++    while (true) {
++      if (await staged.exists()) return pending;
++      if (await failed.exists()) return null;
++      if (!DateTime.now().isBefore(deadline)) return null;
++      await Future<void>.delayed(const Duration(milliseconds: 200));
++    }
++  }
++
+   /// The Node that comes with the app, else `node` 22 or newer on PATH.
+   Future<String> _findNode() async {
+     await place.root.create(recursive: true);
+-    final candidates = [?place.bundledNode, 'node'];
++    final staged = await _stagedNode();
++    final candidates = [?staged, ?place.bundledNode, 'node'];
++    final tried = <String>{};
+     String? old;
+     for (final candidate in candidates) {
++      if (!tried.add(candidate)) continue;
+       try {
+         final result = await Process.run(candidate, [
+           '-p',
+@@ -390,7 +421,12 @@ class LocalComputerController extends ThisComputerController {
+       _stopRemoteWatch();
+       _connection?.close();
+     });
+-    unawaited(_run(++_round));
++    final round = ++_round;
++    // Installing and starting the host does disk work; let the frame that
++    // first asks for this computer finish painting before it begins.
++    StartupPhase.afterCurrentFrame(() {
++      if (_current(round)) unawaited(_run(round));
++    });
+     return const ThisComputer();
+   }
+ 
+@@ -573,12 +609,7 @@ class LocalComputerController extends ThisComputerController {
+     final next = await connection.remoteAccountDo(action, params: params);
+     if (ref.mounted && _connection == connection) {
+       _remoteAccount = next;
+-      state = ThisComputer(
+-        phase: state.phase,
+-        gateway: state.gateway,
+-        remoteAccount: next,
+-        hostEpoch: _ups,
+-      );
++      state = ThisComputer(phase: state.phase, gateway: state.gateway, remoteAccount: next, hostEpoch: _ups);
+     }
+   }
+ 
+@@ -635,20 +666,14 @@ class LocalComputerController extends ThisComputerController {
+   Future<void> remoteSetServer(String serverUrl) => _remoteDo('set-server', params: {'serverUrl': serverUrl});
+ 
+   @override
+-  Future<void> remoteOAuthStart(String providerId, {String? serverUrl}) => _remoteDo(
+-    'oauth-start',
+-    params: {'providerId': providerId, 'serverUrl': ?serverUrl},
+-  );
++  Future<void> remoteOAuthStart(String providerId, {String? serverUrl}) =>
++      _remoteDo('oauth-start', params: {'providerId': providerId, 'serverUrl': ?serverUrl});
+ 
+   @override
+   Future<void> remoteOAuthCancel() => _remoteDo('oauth-cancel');
+ 
+   @override
+-  Future<RemotePasswordLoginResult> remoteLoginPassword(
+-    String email,
+-    String password, {
+-    String? serverUrl,
+-  }) async {
++  Future<RemotePasswordLoginResult> remoteLoginPassword(String email, String password, {String? serverUrl}) async {
+     final connection = _connection ?? (throw StateError('the host is not up'));
+     final result = await connection.remoteAccountLoginPassword(email, password, serverUrl: serverUrl);
+     if (result case RemotePasswordSignedIn(:final state)) {
+@@ -670,8 +695,7 @@ class LocalComputerController extends ThisComputerController {
+       _remoteDo('login-2fa', params: {'challengeToken': challengeToken, 'code': code});
+ 
+   @override
+-  Future<void> remotePairStart({String? serverUrl}) =>
+-      _remoteDo('pair-start', params: {'serverUrl': ?serverUrl});
++  Future<void> remotePairStart({String? serverUrl}) => _remoteDo('pair-start', params: {'serverUrl': ?serverUrl});
+ 
+   @override
+   Future<void> remotePairConfirm(String code) => _remoteDo('pair-confirm', params: {'code': code});
+@@ -686,8 +710,7 @@ class LocalComputerController extends ThisComputerController {
+   Future<void> remoteConnectHost(String hostId) => _remoteDo('connect-host', params: {'hostId': hostId});
+ 
+   @override
+-  Future<void> remoteDisconnectHost({String? hostId}) =>
+-      _remoteDo('disconnect-host', params: {'hostId': ?hostId});
++  Future<void> remoteDisconnectHost({String? hostId}) => _remoteDo('disconnect-host', params: {'hostId': ?hostId});
+ 
+   @override
+   Future<void> remoteRemoveHost(String hostId) => _remoteDo('remove-host', params: {'hostId': hostId});
+diff --git a/app/lib/desktop/window.dart b/app/lib/desktop/window.dart
+index aebad046d..8c4c24efa 100644
+--- a/app/lib/desktop/window.dart
++++ b/app/lib/desktop/window.dart
+@@ -167,6 +167,7 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
+   Completer<void>? _leftFullScreen;
+   Timer? _saveBounds;
+   SharedPreferences? _prefs;
++  bool _startMinimized = false;
+ 
+   /// Runs once right before the window is destroyed and the process exits (not when hiding to the tray).
+   Future<void> Function()? onBeforeQuit;
+@@ -238,23 +239,22 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
+     return pending;
+   }
+ 
+-  /// Sets the window up and shows it where it was. Call once, before `runApp`.
+-  Future<void> init({bool startMinimized = false}) async {
++  /// Sets the window up where it was last time. Call once, before `runApp`;
++  /// the window becomes visible on the first painted frame, and the tray,
++  /// autostart sync and menu bar wait for [finishAfterFirstFrame].
++  Future<void> prepare({bool startMinimized = false}) async {
+     if (!isDesktop) return;
+     if (_isMacOS) {
+       WidgetsBinding.instance.addObserver(this);
+       // A login item gets no arguments: macOS says how it opened the app.
+       startMinimized = startMinimized || await _openedAtLogin();
+     }
++    _startMinimized = startMinimized;
+     final prefs = _prefs = await SharedPreferences.getInstance();
+     closeToTray.value = prefs.getBool(_closeToTrayKey) ?? true;
+-    await _syncAutoStart();
+     // Resolve startup language before creating the tray menu so English systems never start with Chinese labels.
+     AppLocale.use(
+-      AppLocale.resolve(
+-        AppLanguageController.initial.locale,
+-        WidgetsBinding.instance.platformDispatcher.locales,
+-      ),
++      AppLocale.resolve(AppLanguageController.initial.locale, WidgetsBinding.instance.platformDispatcher.locales),
+     );
+     await windowManager.ensureInitialized();
+     await windowManager.setPreventClose(true);
+@@ -271,17 +271,25 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
+       ),
+       () async {
+         if (bounds != null) await windowManager.setBounds(bounds);
+-        if (!startMinimized) {
+-          if (maximized) await windowManager.maximize();
+-          await windowManager.show();
+-          await windowManager.focus();
+-        }
++        if (!startMinimized && maximized) await windowManager.maximize();
+       },
+     );
+     isMaximized.value = !startMinimized && maximized;
+-    if (_isMacOS) await _showMenuBar(appL10n);
++  }
++
++  /// Brings the window forward once Flutter has painted its first frame and
++  /// the remaining desktop chrome (tray, autostart sync, menu bar) off the
++  /// launch path.
++  Future<void> finishAfterFirstFrame() async {
++    if (!isDesktop) return;
++    if (!_startMinimized) {
++      await windowManager.show();
++      await windowManager.focus();
++    }
++    unawaited(_syncAutoStart());
++    if (_isMacOS) unawaited(_showMenuBar(appL10n));
+     await _initTray();
+-    if (startMinimized && !_trayReady) {
++    if (_startMinimized && !_trayReady) {
+       await bringForward();
+     }
+   }
+@@ -418,7 +426,10 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
+         }
+         final entry = await file.readAsString();
+         // Desktop settings switch an entry off by a line in it rather than deleting it.
+-        autoStart.value = !RegExp(r'^(Hidden=true|X-GNOME-Autostart-enabled=false)\s*$', multiLine: true).hasMatch(entry);
++        autoStart.value = !RegExp(
++          r'^(Hidden=true|X-GNOME-Autostart-enabled=false)\s*$',
++          multiLine: true,
++        ).hasMatch(entry);
+         // An AppImage carries its version in its name: after an update the entry would still start the
+         // old file, or nothing once that is gone.
+         final starts = RegExp(r'^Exec=.*$', multiLine: true);
 diff --git a/app/lib/main.dart b/app/lib/main.dart
-index 16e604a..f0b4739 100644
+index 16e604aa5..5f07c34b4 100644
 --- a/app/lib/main.dart
 +++ b/app/lib/main.dart
 @@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
@@ -5325,12 +5689,25 @@ index 16e604a..f0b4739 100644
  import 'desktop/local_computer.dart' show LocalComputerController, localHostProvider, thisComputerOverrides;
  import 'desktop/platform.dart';
  import 'desktop/this_computer.dart' show thisComputerProvider;
-@@ -56,12 +57,19 @@ Future<void> _startApp([List<String> args = const []]) async {
+@@ -17,6 +18,7 @@ import 'feel/feel.dart';
+ import 'launch/launch_state.dart';
+ import 'links/page_links.dart' show registerPageLink, tavernPageLink;
+ import 'runtime/local_paths.dart';
++import 'startup/startup_phase.dart';
+ import 'state/agent_backend_state.dart' show AgentBackendChoiceController;
+ import 'state/hosts_state.dart' show HostRef;
+ import 'state/locale_state.dart';
+@@ -54,19 +56,33 @@ Future<void> _startApp([List<String> args = const []]) async {
+   // Edge-to-edge with transparent system bars; pages refine the icon brightness
+   // through AnnotatedRegion(dshSystemOverlay(...)).
    if (isDesktop) {
-     // No system bars to colour; the window is set up (frameless, remembered place, tray) first.
-     await DesktopWindow.instance.init(startMinimized: args.contains('--minimized'));
+-    // No system bars to colour; the window is set up (frameless, remembered place, tray) first.
+-    await DesktopWindow.instance.init(startMinimized: args.contains('--minimized'));
++    // No system bars to colour; the window's geometry is prepared first, but
++    // the tray, autostart sync, menu bar and desktop control wait for the first
++    // painted frame so the lightweight startup page comes up immediately.
++    await DesktopWindow.instance.prepare(startMinimized: args.contains('--minimized'));
 +    final desktopControl = DesktopControlHost();
-+    unawaited(desktopControl.start());
      final container = ProviderContainer(
        overrides: [...thisComputerOverrides(), windowControlsProvider.overrideWithValue(DesktopWindow.instance)],
      );
@@ -5346,10 +5723,342 @@ index 16e604a..f0b4739 100644
 +      }
 +    };
      runApp(UncontrolledProviderScope(container: container, child: const DshApp()));
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      StartupPhase.markFirstFrame();
++      unawaited(DesktopWindow.instance.finishAfterFirstFrame());
++      unawaited(desktopControl.start());
++    });
    } else {
      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+     SystemChrome.setSystemUIOverlayStyle(dshSystemOverlay(PlatformDispatcher.instance.platformBrightness));
+     runApp(const ProviderScope(child: DshApp()));
++    WidgetsBinding.instance.addPostFrameCallback((_) => StartupPhase.markFirstFrame());
+   }
+   _scheduleDeferredWarmup();
+ }
+@@ -80,7 +96,7 @@ void _scheduleDeferredWarmup() {
+     unawaited(MetalShader.load());
+   }
+ 
+-  WidgetsBinding.instance.addPostFrameCallback((_) {
++  void runWhenSettled() {
+     final launch = LaunchController.active.value;
+     if (launch == null || launch.phase == LaunchPhase.leaving || launch.phase == LaunchPhase.gone) {
+       runWarmup();
+@@ -94,5 +110,7 @@ void _scheduleDeferredWarmup() {
+     }
+ 
+     launch.addListener(onLaunch);
+-  });
++  }
++
++  unawaited(StartupPhase.afterFirstPage.then((_) => runWhenSettled()));
+ }
+diff --git a/app/lib/startup/startup_phase.dart b/app/lib/startup/startup_phase.dart
+new file mode 100644
+index 000000000..0d4da3618
+--- /dev/null
++++ b/app/lib/startup/startup_phase.dart
+@@ -0,0 +1,43 @@
++import 'dart:async';
++
++import 'package:flutter/scheduler.dart';
++
++/// Startup milestones that background work can wait on so it never competes
++/// with the first frame or the first page.
++abstract final class StartupPhase {
++  static final Completer<void> _firstFrame = Completer<void>();
++  static final Completer<void> _firstPage = Completer<void>();
++
++  static bool get firstFrameDone => _firstFrame.isCompleted;
++  static bool get firstPageDone => _firstPage.isCompleted;
++
++  static Future<void> get afterFirstFrame => _firstFrame.future;
++  static Future<void> get afterFirstPage => _firstPage.future;
++
++  static void markFirstFrame() {
++    if (!_firstFrame.isCompleted) _firstFrame.complete();
++  }
++
++  static void markFirstPage() {
++    if (!_firstPage.isCompleted) _firstPage.complete();
++  }
++
++  /// Runs [action] once the frame currently being built has been painted.
++  /// Called outside a frame, it runs on the next microtask, keeping tests and
++  /// callers that read providers directly responsive.
++  static void afterCurrentFrame(void Function() action) {
++    final SchedulerBinding binding;
++    try {
++      binding = SchedulerBinding.instance;
++    } catch (_) {
++      // Pure unit tests run without a Flutter binding.
++      scheduleMicrotask(action);
++      return;
++    }
++    if (binding.schedulerPhase == SchedulerPhase.idle) {
++      scheduleMicrotask(action);
++      return;
++    }
++    binding.addPostFrameCallback((_) => action());
++  }
++}
+diff --git a/app/lib/state/agent_backends_scan_state.dart b/app/lib/state/agent_backends_scan_state.dart
+index 0fd66ac9a..77c96beea 100644
+--- a/app/lib/state/agent_backends_scan_state.dart
++++ b/app/lib/state/agent_backends_scan_state.dart
+@@ -13,6 +13,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
+ import '../l10n/l10n.dart';
++import '../startup/startup_phase.dart';
+ import 'agent_backend_state.dart';
+ import 'agent_known_state.dart';
+ import 'agent_live_state.dart';
+@@ -64,7 +65,10 @@ String agentDetectErrorReason(L10n l10n, Object error) {
+ }
+ 
+ /// Clock used for scan cooldown checks; overridable in tests.
+-final agentScanClockProvider = Provider<DateTime Function()>((_) => () => clock.now());
++final agentScanClockProvider = Provider<DateTime Function()>(
++  (_) =>
++      () => clock.now(),
++);
+ 
+ /// Container-scoped in-memory SWR snapshot cache keyed by `<hostKind>.<hostId>`.
+ final _agentBackendsMemoryCacheProvider = Provider<Map<String, AgentBackendsSnapshot>>((_) => {});
+@@ -207,12 +211,12 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+     if (connection == null || !connection.client.canReachAgentBackends) return;
+     _activated = true;
+     final gen = _generation;
+-    unawaited(
+-      Future.microtask(() async {
+-        if (!ref.mounted || gen != _generation) return;
+-        await _runScan(force: false, allowSwr: true);
+-      }),
+-    );
++    // Detecting an ACP agent starts its executable. Let the page paint first
++    // and probe asynchronously instead of competing with the first frame.
++    StartupPhase.afterCurrentFrame(() {
++      if (!ref.mounted || gen != _generation) return;
++      unawaited(_runScan(force: false, allowSwr: true));
++    });
+   }
+ 
+   /// Quietly re-scans if activated, idle, and past [cooldown].
+@@ -412,11 +416,7 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+         if (!ref.mounted || gen != _generation) return;
+       }
+ 
+-      state = state.copyWith(
+-        loading: state.snapshot == null,
+-        rescanning: true,
+-        clearError: state.snapshot == null,
+-      );
++      state = state.copyWith(loading: state.snapshot == null, rescanning: true, clearError: state.snapshot == null);
+ 
+       final phase1 = await _fetchPhase1(connection, force: force);
+       if (!ref.mounted || gen != _generation) return;
+@@ -557,12 +557,7 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+     required int generation,
+   }) async {
+     try {
+-      final response = await connection.client.agentBackends(
+-        lang: _scanLang,
+-        refresh: force,
+-        only: [id],
+-        wsl: false,
+-      );
++      final response = await connection.client.agentBackends(lang: _scanLang, refresh: force, only: [id], wsl: false);
+       if (!ref.mounted || generation != _generation) return;
+       final current = state.snapshot;
+       if (current == null) return;
+@@ -570,8 +565,8 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+       final item = rawItem == null
+           ? null
+           : (rawItem.wslMatches.isEmpty && current.wsl?.enabled == true
+-              ? _withWslMatches(rawItem, _matchesForBackend(current.wsl, rawItem.id))
+-              : rawItem);
++                ? _withWslMatches(rawItem, _matchesForBackend(current.wsl, rawItem.id))
++                : rawItem);
+       var updated = item != null ? _replaceBackend(current, item) : _markProbeFailed(current, id, null);
+       if (response.wsl case final wsl?) {
+         updated = _applyWslSnapshot(updated, wsl);
+@@ -580,12 +575,7 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+         updated = updated.copyWith(live: response.live);
+       }
+       final nextProbing = {...state.probingIds}..remove(id);
+-      state = state.copyWith(
+-        snapshot: updated,
+-        probingIds: nextProbing,
+-        fromCache: false,
+-        clearError: true,
+-      );
++      state = state.copyWith(snapshot: updated, probingIds: nextProbing, fromCache: false, clearError: true);
+       ref.read(knownAgentsProvider.notifier).keep(updated.backends);
+     } catch (error) {
+       if (!ref.mounted || generation != _generation) return;
+@@ -594,22 +584,14 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+       final detail = error is DshException ? error.message : '$error';
+       final updated = _markProbeFailed(current, id, detail);
+       final nextProbing = {...state.probingIds}..remove(id);
+-      state = state.copyWith(
+-        snapshot: updated,
+-        probingIds: nextProbing,
+-        fromCache: false,
+-      );
++      state = state.copyWith(snapshot: updated, probingIds: nextProbing, fromCache: false);
+     }
+   }
+ 
+   /// Dedicated Phase 2 WSL scan (`only: [], wsl: true`) so running distros are
+   /// refreshed even when no native CLI needs probing and without blocking
+   /// per-backend CLI probes. Rebuilds `wslMatches` across ALL backends.
+-  Future<void> _probeWsl(
+-    HostConnection connection, {
+-    required bool force,
+-    required int generation,
+-  }) async {
++  Future<void> _probeWsl(HostConnection connection, {required bool force, required int generation}) async {
+     try {
+       final response = await connection.client.agentBackends(
+         lang: _scanLang,
+@@ -657,23 +639,23 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+       for (final distro in wsl.distros) {
+         for (final cli in distro.clis) {
+           if (cli.backendId.isEmpty) continue;
+-          byBackend.putIfAbsent(cli.backendId, () => []).add(
+-            AgentWslMatch(
+-              distro: distro.name,
+-              executablePath: cli.executablePath,
+-              version: cli.version,
+-              source: cli.source,
+-              state: distro.state,
+-            ),
+-          );
++          byBackend
++              .putIfAbsent(cli.backendId, () => [])
++              .add(
++                AgentWslMatch(
++                  distro: distro.name,
++                  executablePath: cli.executablePath,
++                  version: cli.version,
++                  source: cli.source,
++                  state: distro.state,
++                ),
++              );
+         }
+       }
+     }
+     return snapshot.copyWith(
+       wsl: wsl,
+-      backends: [
+-        for (final backend in snapshot.backends) _withWslMatches(backend, byBackend[backend.id] ?? const []),
+-      ],
++      backends: [for (final backend in snapshot.backends) _withWslMatches(backend, byBackend[backend.id] ?? const [])],
+     );
+   }
+ 
+diff --git a/app/lib/ui/shell/root_gate.dart b/app/lib/ui/shell/root_gate.dart
+index 53b05cafa..fca857fd5 100644
+--- a/app/lib/ui/shell/root_gate.dart
++++ b/app/lib/ui/shell/root_gate.dart
+@@ -17,6 +17,7 @@ import '../../diagnostics/automatic_diagnostics.dart';
+ import '../../runtime/runtime_bridge.dart';
+ import '../../runtime/runtime_state.dart';
+ import '../../share_code/guest_fs.dart';
++import '../../startup/startup_phase.dart';
+ import '../../state/android_features.dart';
+ import '../../state/app_mode_state.dart';
+ import '../../state/engine_control.dart';
+@@ -519,6 +520,7 @@ class _RootGateState extends ConsumerState<RootGate> {
+       _launchReady = true;
+       WidgetsBinding.instance.addPostFrameCallback((_) {
+         StartupTrace.mark('first page');
++        StartupPhase.markFirstPage();
+         final launch = LaunchController.active.value;
+         if (launch == null) return StartupTrace.finished();
+         launch.ready();
+@@ -537,12 +539,32 @@ class _RootGateState extends ConsumerState<RootGate> {
+ }
+ 
+ /// Shown for the few hundred ms before settings and runtime status arrive. Same
+-/// colour as the Android launch window; the mark fades in only if loading is slow.
+-class _Splash extends StatefulWidget {
++/// colour as the Android launch window; drawn with a plain gradient and the
++/// mark so the first frame needs no blur shaders or wallpaper work.
++class _Splash extends StatelessWidget {
+   const _Splash();
+ 
+   @override
+-  State<_Splash> createState() => _SplashState();
++  Widget build(BuildContext context) {
++    final surfaces = DshSurfaces.maybeOf(context);
++    return AnnotatedRegion<SystemUiOverlayStyle>(
++      value: dshSystemOverlay(Theme.of(context).brightness),
++      child: DecoratedBox(
++        decoration: surfaces == null
++            ? BoxDecoration(color: Theme.of(context).scaffoldBackgroundColor)
++            : BoxDecoration(
++                gradient: LinearGradient(
++                  begin: Alignment.topCenter,
++                  end: Alignment.bottomCenter,
++                  colors: [surfaces.backdropTop, surfaces.backdropBottom],
++                ),
++              ),
++        child: const Center(
++          child: Column(mainAxisSize: MainAxisSize.min, children: [BrandMark(size: 64, tile: true), _ResetFinishing()]),
++        ),
++      ),
++    );
++  }
+ }
+ 
+ /// HarmonyOS finishes a reset as the app opens, before the first status: a
+@@ -562,41 +584,3 @@ class _ResetFinishing extends ConsumerWidget {
+     );
+   }
+ }
+-
+-class _SplashState extends State<_Splash> {
+-  bool _visible = false;
+-  Timer? _timer;
+-
+-  @override
+-  void initState() {
+-    super.initState();
+-    _timer = Timer(const Duration(milliseconds: 400), () {
+-      if (mounted) setState(() => _visible = true);
+-    });
+-  }
+-
+-  @override
+-  void dispose() {
+-    _timer?.cancel();
+-    super.dispose();
+-  }
+-
+-  @override
+-  Widget build(BuildContext context) {
+-    return AnnotatedRegion<SystemUiOverlayStyle>(
+-      value: dshSystemOverlay(Theme.of(context).brightness),
+-      child: AppBackdrop(
+-        child: Center(
+-          child: AnimatedOpacity(
+-            opacity: _visible ? 1 : 0,
+-            duration: AppMotion.of(context, AppMotion.slow),
+-            child: const Column(
+-              mainAxisSize: MainAxisSize.min,
+-              children: [BrandMark(size: 64, tile: true), _ResetFinishing()],
+-            ),
+-          ),
+-        ),
+-      ),
+-    );
+-  }
+-}
 diff --git a/app/linux/CMakeLists.txt b/app/linux/CMakeLists.txt
-index 309315c..58a7b56 100644
+index 309315cb2..58a7b561a 100644
 --- a/app/linux/CMakeLists.txt
 +++ b/app/linux/CMakeLists.txt
 @@ -73,6 +73,13 @@ set_target_properties(${BINARY_NAME}
@@ -5368,7 +6077,7 @@ index 309315c..58a7b56 100644
  # By default, "installing" just makes a relocatable bundle in the build
 diff --git a/app/test/desktop/control/desktop_control_host_test.dart b/app/test/desktop/control/desktop_control_host_test.dart
 new file mode 100644
-index 0000000..1f6e25f
+index 000000000..1f6e25fad
 --- /dev/null
 +++ b/app/test/desktop/control/desktop_control_host_test.dart
 @@ -0,0 +1,54 @@
@@ -5428,7 +6137,7 @@ index 0000000..1f6e25f
 +}
 diff --git a/app/test/desktop/control/desktop_control_server_test.dart b/app/test/desktop/control/desktop_control_server_test.dart
 new file mode 100644
-index 0000000..4429c66
+index 000000000..4429c6605
 --- /dev/null
 +++ b/app/test/desktop/control/desktop_control_server_test.dart
 @@ -0,0 +1,221 @@
@@ -5655,7 +6364,7 @@ index 0000000..4429c66
 +}
 diff --git a/app/test/desktop/control/desktop_control_service_test.dart b/app/test/desktop/control/desktop_control_service_test.dart
 new file mode 100644
-index 0000000..77326e4
+index 000000000..77326e43a
 --- /dev/null
 +++ b/app/test/desktop/control/desktop_control_service_test.dart
 @@ -0,0 +1,566 @@
@@ -6227,7 +6936,7 @@ index 0000000..77326e4
 +}
 diff --git a/app/test/desktop/control/linux_keys_test.dart b/app/test/desktop/control/linux_keys_test.dart
 new file mode 100644
-index 0000000..a9cb7d9
+index 000000000..a9cb7d966
 --- /dev/null
 +++ b/app/test/desktop/control/linux_keys_test.dart
 @@ -0,0 +1,38 @@
@@ -6270,7 +6979,7 @@ index 0000000..a9cb7d9
 +  });
 +}
 diff --git a/docs/architecture.md b/docs/architecture.md
-index 8d11408..a8516d1 100644
+index 8d114088b..a8516d17a 100644
 --- a/docs/architecture.md
 +++ b/docs/architecture.md
 @@ -240,6 +240,7 @@ DeepSeek 对话导入由 `packages/dsh_client/lib/src/deepseek_import_api.dart`
@@ -6282,7 +6991,7 @@ index 8d11408..a8516d1 100644
  
  插件包管理的引擎侧改动集中在 `runtime/patches/dsh-plugin-manager.diff`。更新在修改 profile 前重新核对已安装版本，并保留锁内的最终 bundle 选择；取消在恢复文件前确认本次启动的进程组已停止，无法确认时保留运行记录并返回失败。
 diff --git a/docs/design/desktop.md b/docs/design/desktop.md
-index 67b2abd..a6273a2 100644
+index 67b2abdb4..a6273a218 100644
 --- a/docs/design/desktop.md
 +++ b/docs/design/desktop.md
 @@ -175,3 +175,23 @@ Linux 桌面端与 Windows 共用 `app/lib/desktop/`、独立 Agent 主机和 No
@@ -6310,7 +7019,7 @@ index 67b2abd..a6273a2 100644
 +- 多显示器与缩放：坐标按观察图像尺寸映射，Linux 目前只在单显示器环境实机验证，多显示器的主屏标注与跨屏坐标尚未实机验证；macOS 的 Retina 缩放按 CGDisplay 像素尺寸与 AX 点数换算，同样缺少真机验证。
 +- GTK 滑块等控件的无障碍 Value/动作语义有限，可能需要按坐标拖动；无障碍树只覆盖观察范围内的可见元素，扫描有节点数、深度和时限上限，超出时会标注已截断。
 diff --git a/runtime/agent-host/README.md b/runtime/agent-host/README.md
-index 633233b..f2a08e5 100644
+index 633233ba2..f2a08e540 100644
 --- a/runtime/agent-host/README.md
 +++ b/runtime/agent-host/README.md
 @@ -78,6 +78,24 @@ agent-host 启动；之后新开的会话会发现它，已经运行的会话保
@@ -6340,7 +7049,7 @@ index 633233b..f2a08e5 100644
  `lib/vendor/agent-backends` 来自
 diff --git a/runtime/agent-host/lib/agents/desktop-mcp-shim.js b/runtime/agent-host/lib/agents/desktop-mcp-shim.js
 new file mode 100644
-index 0000000..6b38761
+index 000000000..6b38761a4
 --- /dev/null
 +++ b/runtime/agent-host/lib/agents/desktop-mcp-shim.js
 @@ -0,0 +1,107 @@
@@ -6453,7 +7162,7 @@ index 0000000..6b38761
 +});
 diff --git a/runtime/agent-host/lib/agents/desktop-mcp.js b/runtime/agent-host/lib/agents/desktop-mcp.js
 new file mode 100644
-index 0000000..d75f0a3
+index 000000000..d75f0a3e0
 --- /dev/null
 +++ b/runtime/agent-host/lib/agents/desktop-mcp.js
 @@ -0,0 +1,141 @@
@@ -6599,7 +7308,7 @@ index 0000000..d75f0a3
 +  },
 +];
 diff --git a/runtime/agent-host/lib/dsh.js b/runtime/agent-host/lib/dsh.js
-index ec65320..93d9438 100644
+index ec65320fd..93d943844 100644
 --- a/runtime/agent-host/lib/dsh.js
 +++ b/runtime/agent-host/lib/dsh.js
 @@ -220,7 +220,7 @@ async function probePosixDesktopLock(home, effectiveEnv, knownPids) {
@@ -6642,7 +7351,7 @@ index ec65320..93d9438 100644
      if (epoch !== lifecycle) throw Object.assign(new Error('DSH start was cancelled'), { code: 'stopped' });
      const tail = redactTokens(await readFile(logFile, 'utf8').catch(() => '')).trim().split(/\r?\n/).slice(-5).join('\n');
 diff --git a/runtime/agent-host/lib/server.js b/runtime/agent-host/lib/server.js
-index 0883da8..d840549 100644
+index 0883da8d0..d84054934 100644
 --- a/runtime/agent-host/lib/server.js
 +++ b/runtime/agent-host/lib/server.js
 @@ -14,6 +14,7 @@ import { readInstalled, RUNNER } from './service/install.js';
@@ -6664,9 +7373,44 @@ index 0883da8..d840549 100644
    const routes = createAgentRoutes({ send, getHub: () => hub });
    const startedAt = Date.now();
    let closing, release, restarting, gateway, remote, autostartReading;
+diff --git a/runtime/agent-host/lib/web-hive.js b/runtime/agent-host/lib/web-hive.js
+index c5fc8e051..3bb3286c1 100644
+--- a/runtime/agent-host/lib/web-hive.js
++++ b/runtime/agent-host/lib/web-hive.js
+@@ -6,6 +6,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
+ import { createServer } from 'node:http';
+ import { join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
++import { desktopMcpServers } from './agents/desktop-mcp.js';
+ import { acceptUpgrade } from './ws.js';
+ import { createLink } from './web-hive-link.js';
+ 
+@@ -119,7 +120,21 @@ export function createWebHive(dataRoot) {
+     await mkdir(dir, { recursive: true, mode: 0o700 });
+     const installed = existsSync(patch);
+     const plugin = fileURLToPath(new URL('./web-hive-plugin.js', import.meta.url)).replaceAll('\\', '/');
+-    const overlay = [{ insert: [{ id: 'dsh-go-hive', name: plugin, config: { dataRoot } }] }];
++    const [desktop] = await desktopMcpServers();
++    const overlay = [{ insert: [
++      { id: 'dsh-go-hive', name: plugin, config: { dataRoot } },
++      ...(desktop ? [{
++        id: 'dsh-go-desktop-mcp',
++        name: '@deepseek-ai/dsh-mcp-client',
++        config: {
++          serverName: desktop.name,
++          transport: 'stdio',
++          command: desktop.command,
++          args: desktop.args,
++          ...(desktop.env ? { env: desktop.env } : {}),
++        },
++      }] : []),
++    ] }];
+     await writeFile(patch, JSON.stringify(overlay) + '\n', { mode: 0o600 });
+     server.listen(0, '127.0.0.1');
+     await once(server, 'listening');
 diff --git a/runtime/tests/agent-host-desktop-mcp.test.mjs b/runtime/tests/agent-host-desktop-mcp.test.mjs
 new file mode 100644
-index 0000000..cb112e5
+index 000000000..cb112e5b9
 --- /dev/null
 +++ b/runtime/tests/agent-host-desktop-mcp.test.mjs
 @@ -0,0 +1,298 @@
@@ -6969,7 +7713,7 @@ index 0000000..cb112e5
 +  }
 +});
 diff --git a/runtime/tests/agent-host-dsh.test.mjs b/runtime/tests/agent-host-dsh.test.mjs
-index 7dbf077..dfd9673 100644
+index 7dbf07734..dfd96731d 100644
 --- a/runtime/tests/agent-host-dsh.test.mjs
 +++ b/runtime/tests/agent-host-dsh.test.mjs
 @@ -151,15 +151,17 @@ test('status and endpoint share one login per launch and only renew after unauth
@@ -6993,3 +7737,70 @@ index 7dbf077..dfd9673 100644
  });
  
  test('Windows managed web and both ACP scans skip the Desktop private shim even with npm off PATH', { skip: !WINDOWS }, async t => {
+diff --git a/runtime/tests/agent-host-web-hive.test.mjs b/runtime/tests/agent-host-web-hive.test.mjs
+index eb9028409..7e7eb92bb 100644
+--- a/runtime/tests/agent-host-web-hive.test.mjs
++++ b/runtime/tests/agent-host-web-hive.test.mjs
+@@ -113,6 +113,18 @@ async function setup(t) {
+   return { dataRoot, hive, hub, peers: hub.peers };
+ }
+ 
++test('the Web patch also gives the harness the desktop MCP client', async t => {
++  const { dataRoot } = await setup(t);
++  const overlay = JSON.parse(await readFile(join(dataRoot, 'dsh', 'hive.yml'), 'utf8'));
++  const entries = overlay[0].insert;
++  const mcp = entries.find(entry => entry.id === 'dsh-go-desktop-mcp');
++  assert.equal(mcp.name, '@deepseek-ai/dsh-mcp-client');
++  assert.equal(mcp.config.serverName, 'desktop');
++  assert.equal(mcp.config.transport, 'stdio');
++  assert.equal(mcp.config.args[0], new URL('../agent-host/lib/agents/desktop-mcp-shim.js', import.meta.url).pathname);
++  assert.ok(entries.some(entry => entry.id === 'dsh-go-hive'));
++});
++
+ test('WebDSH joins only invited chats, both sides can ask and wait, ACP returns on disconnect', async t => {
+   const { dataRoot, hive, peers, hub } = await setup(t);
+   const available = async () => (await peers.around()).agents.map(a => a.id);
+diff --git a/tooling/desktop/AppRun b/tooling/desktop/AppRun
+index 8b0c6d267..ed59523ce 100755
+--- a/tooling/desktop/AppRun
++++ b/tooling/desktop/AppRun
+@@ -19,19 +19,28 @@ if [[ -n "${APPIMAGE:-}" && -n "${HOME:-}" && -x "$BUNDLE/data/node/node" ]]; th
+   fi
+   node_dir="$runtime_dir/node-${node_ver}"
+   node_dst="$node_dir/node"
+-  if [[ ! -x "$node_dst" ]]; then
+-    mkdir -p "$node_dir" 2>/dev/null || true
+-    tmp_node="$node_dir/.node.$$.tmp"
+-    if cp "$BUNDLE/data/node/node" "$tmp_node" 2>/dev/null \
+-      && chmod 0755 "$tmp_node" 2>/dev/null \
+-      && "$tmp_node" --version >/dev/null 2>&1 \
+-      && mv -f "$tmp_node" "$node_dst" 2>/dev/null; then
+-      export DSH_BUNDLED_NODE="$node_dst"
+-    else
+-      rm -f "$tmp_node" 2>/dev/null || true
+-    fi
++  node_failed="$node_dst.failed"
++  if [[ -x "$node_dst" ]]; then
++    export DSH_BUNDLED_NODE="$node_dst"
+   else
++    mkdir -p "$node_dir" 2>/dev/null || true
++    rm -f "$node_failed" 2>/dev/null || true
++    # Stage a large Node binary in the background so the window can open at
++    # once; LocalHost waits for this file after its first frame.
++    (
++      tmp_node="$node_dir/.node.$BASHPID.tmp"
++      if cp "$BUNDLE/data/node/node" "$tmp_node" 2>/dev/null \
++        && chmod 0755 "$tmp_node" 2>/dev/null \
++        && "$tmp_node" --version >/dev/null 2>&1 \
++        && mv -f "$tmp_node" "$node_dst" 2>/dev/null; then
++        rm -f "$node_failed" 2>/dev/null || true
++      else
++        rm -f "$tmp_node" 2>/dev/null || true
++        : > "$node_failed" 2>/dev/null || true
++      fi
++    ) </dev/null >/dev/null 2>&1 &
+     export DSH_BUNDLED_NODE="$node_dst"
++    export DSH_BUNDLED_NODE_PENDING=1
+   fi
+ fi
+ 
