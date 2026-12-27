@@ -1,0 +1,988 @@
+diff --git a/app/lib/desktop/window.dart b/app/lib/desktop/window.dart
+index aebad046d..c37e65034 100644
+--- a/app/lib/desktop/window.dart
++++ b/app/lib/desktop/window.dart
+@@ -167,6 +167,7 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
+   Completer<void>? _leftFullScreen;
+   Timer? _saveBounds;
+   SharedPreferences? _prefs;
++  bool _startMinimized = false;
+ 
+   /// Runs once right before the window is destroyed and the process exits (not when hiding to the tray).
+   Future<void> Function()? onBeforeQuit;
+@@ -238,23 +239,22 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
+     return pending;
+   }
+ 
+-  /// Sets the window up and shows it where it was. Call once, before `runApp`.
+-  Future<void> init({bool startMinimized = false}) async {
++  /// Sets the window up where it was last time. Call once, before `runApp`;
++  /// the window becomes visible on the first painted frame, and the tray,
++  /// autostart sync and menu bar wait for [finishAfterFirstFrame].
++  Future<void> prepare({bool startMinimized = false}) async {
+     if (!isDesktop) return;
+     if (_isMacOS) {
+       WidgetsBinding.instance.addObserver(this);
+       // A login item gets no arguments: macOS says how it opened the app.
+       startMinimized = startMinimized || await _openedAtLogin();
+     }
++    _startMinimized = startMinimized;
+     final prefs = _prefs = await SharedPreferences.getInstance();
+     closeToTray.value = prefs.getBool(_closeToTrayKey) ?? true;
+-    await _syncAutoStart();
+     // Resolve startup language before creating the tray menu so English systems never start with Chinese labels.
+     AppLocale.use(
+-      AppLocale.resolve(
+-        AppLanguageController.initial.locale,
+-        WidgetsBinding.instance.platformDispatcher.locales,
+-      ),
++      AppLocale.resolve(AppLanguageController.initial.locale, WidgetsBinding.instance.platformDispatcher.locales),
+     );
+     await windowManager.ensureInitialized();
+     await windowManager.setPreventClose(true);
+@@ -271,17 +271,25 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
+       ),
+       () async {
+         if (bounds != null) await windowManager.setBounds(bounds);
+-        if (!startMinimized) {
+-          if (maximized) await windowManager.maximize();
+-          await windowManager.show();
+-          await windowManager.focus();
+-        }
++        if (!startMinimized && maximized) await windowManager.maximize();
+       },
+     );
+     isMaximized.value = !startMinimized && maximized;
+-    if (_isMacOS) await _showMenuBar(appL10n);
++  }
++
++  /// Brings the window forward once Flutter has painted its first frame and
++  /// the remaining desktop chrome (tray, autostart sync, menu bar) off the
++  /// launch path.
++  Future<void> finishAfterFirstFrame() async {
++    if (!isDesktop) return;
++    if (!_startMinimized && !_isLinux) {
++      await windowManager.show();
++      await windowManager.focus();
++    }
++    unawaited(_syncAutoStart());
++    if (_isMacOS) unawaited(_showMenuBar(appL10n));
+     await _initTray();
+-    if (startMinimized && !_trayReady) {
++    if (_startMinimized && !_trayReady) {
+       await bringForward();
+     }
+   }
+@@ -418,7 +426,10 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
+         }
+         final entry = await file.readAsString();
+         // Desktop settings switch an entry off by a line in it rather than deleting it.
+-        autoStart.value = !RegExp(r'^(Hidden=true|X-GNOME-Autostart-enabled=false)\s*$', multiLine: true).hasMatch(entry);
++        autoStart.value = !RegExp(
++          r'^(Hidden=true|X-GNOME-Autostart-enabled=false)\s*$',
++          multiLine: true,
++        ).hasMatch(entry);
+         // An AppImage carries its version in its name: after an update the entry would still start the
+         // old file, or nothing once that is gone.
+         final starts = RegExp(r'^Exec=.*$', multiLine: true);
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 16e604aa5..5f07c34b4 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import 'app.dart';
++import 'desktop/control/desktop_control_host.dart';
+ import 'desktop/local_computer.dart' show LocalComputerController, localHostProvider, thisComputerOverrides;
+ import 'desktop/platform.dart';
+ import 'desktop/this_computer.dart' show thisComputerProvider;
+@@ -17,6 +18,7 @@ import 'feel/feel.dart';
+ import 'launch/launch_state.dart';
+ import 'links/page_links.dart' show registerPageLink, tavernPageLink;
+ import 'runtime/local_paths.dart';
++import 'startup/startup_phase.dart';
+ import 'state/agent_backend_state.dart' show AgentBackendChoiceController;
+ import 'state/hosts_state.dart' show HostRef;
+ import 'state/locale_state.dart';
+@@ -54,19 +56,33 @@ Future<void> _startApp([List<String> args = const []]) async {
+   // Edge-to-edge with transparent system bars; pages refine the icon brightness
+   // through AnnotatedRegion(dshSystemOverlay(...)).
+   if (isDesktop) {
+-    // No system bars to colour; the window is set up (frameless, remembered place, tray) first.
+-    await DesktopWindow.instance.init(startMinimized: args.contains('--minimized'));
++    // No system bars to colour; the window's geometry is prepared first, but
++    // the tray, autostart sync, menu bar and desktop control wait for the first
++    // painted frame so the lightweight startup page comes up immediately.
++    await DesktopWindow.instance.prepare(startMinimized: args.contains('--minimized'));
++    final desktopControl = DesktopControlHost();
+     final container = ProviderContainer(
+       overrides: [...thisComputerOverrides(), windowControlsProvider.overrideWithValue(DesktopWindow.instance)],
+     );
+-    DesktopWindow.instance.onBeforeQuit = () => container.exists(thisComputerProvider)
+-        ? (container.read(thisComputerProvider.notifier) as LocalComputerController).stopForQuit()
+-        : container.read(localHostProvider).stop();
++    DesktopWindow.instance.onBeforeQuit = () async {
++      await desktopControl.stop();
++      if (container.exists(thisComputerProvider)) {
++        await (container.read(thisComputerProvider.notifier) as LocalComputerController).stopForQuit();
++      } else {
++        await container.read(localHostProvider).stop();
++      }
++    };
+     runApp(UncontrolledProviderScope(container: container, child: const DshApp()));
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      StartupPhase.markFirstFrame();
++      unawaited(DesktopWindow.instance.finishAfterFirstFrame());
++      unawaited(desktopControl.start());
++    });
+   } else {
+     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+     SystemChrome.setSystemUIOverlayStyle(dshSystemOverlay(PlatformDispatcher.instance.platformBrightness));
+     runApp(const ProviderScope(child: DshApp()));
++    WidgetsBinding.instance.addPostFrameCallback((_) => StartupPhase.markFirstFrame());
+   }
+   _scheduleDeferredWarmup();
+ }
+@@ -80,7 +96,7 @@ void _scheduleDeferredWarmup() {
+     unawaited(MetalShader.load());
+   }
+ 
+-  WidgetsBinding.instance.addPostFrameCallback((_) {
++  void runWhenSettled() {
+     final launch = LaunchController.active.value;
+     if (launch == null || launch.phase == LaunchPhase.leaving || launch.phase == LaunchPhase.gone) {
+       runWarmup();
+@@ -94,5 +110,7 @@ void _scheduleDeferredWarmup() {
+     }
+ 
+     launch.addListener(onLaunch);
+-  });
++  }
++
++  unawaited(StartupPhase.afterFirstPage.then((_) => runWhenSettled()));
+ }
+diff --git a/app/lib/startup/startup_phase.dart b/app/lib/startup/startup_phase.dart
+new file mode 100644
+index 000000000..e5c8030ca
+--- /dev/null
++++ b/app/lib/startup/startup_phase.dart
+@@ -0,0 +1,73 @@
++import 'dart:async';
++
++import 'package:flutter/foundation.dart'
++    show TargetPlatform, defaultTargetPlatform, kIsWeb;
++import 'package:flutter/scheduler.dart';
++import 'package:flutter/services.dart';
++
++/// Startup milestones that background work can wait on so it never competes
++/// with the first frame or the first page.
++abstract final class StartupPhase {
++  static const _startupChannel = MethodChannel('dsh/startup');
++  static final Completer<void> _firstFrame = Completer<void>();
++  static final Completer<void> _firstPage = Completer<void>();
++
++  static bool get firstFrameDone => _firstFrame.isCompleted;
++  static bool get firstPageDone => _firstPage.isCompleted;
++
++  static Future<void> get afterFirstFrame => _firstFrame.future;
++  static Future<void> get afterFirstPage => _firstPage.future;
++
++  static void markFirstFrame() {
++    if (!_firstFrame.isCompleted) _firstFrame.complete();
++  }
++
++  static void markFirstPage() {
++    if (_firstPage.isCompleted) return;
++    _firstPage.complete();
++    if (kIsWeb || defaultTargetPlatform != TargetPlatform.linux) return;
++    try {
++      final binding = SchedulerBinding.instance;
++      void onTimings(List<FrameTiming> timings) {
++        if (timings.isEmpty) return;
++        binding.removeTimingsCallback(onTimings);
++        _notifyLinuxFirstPage();
++      }
++
++      binding.addTimingsCallback(onTimings);
++    } on Object {
++      _notifyLinuxFirstPage();
++    }
++  }
++
++  static void _notifyLinuxFirstPage() {
++    try {
++      unawaited(
++        _startupChannel
++            .invokeMethod<void>('firstPage')
++            .then<void>((_) {}, onError: (Object _) {}),
++      );
++    } on Object {
++      // Tests or a runner without the channel: nothing to hide.
++    }
++  }
++
++  /// Runs [action] once the frame currently being built has been painted.
++  /// Called outside a frame, it runs on the next microtask, keeping tests and
++  /// callers that read providers directly responsive.
++  static void afterCurrentFrame(void Function() action) {
++    final SchedulerBinding binding;
++    try {
++      binding = SchedulerBinding.instance;
++    } catch (_) {
++      // Pure unit tests run without a Flutter binding.
++      scheduleMicrotask(action);
++      return;
++    }
++    if (binding.schedulerPhase == SchedulerPhase.idle) {
++      scheduleMicrotask(action);
++      return;
++    }
++    binding.addPostFrameCallback((_) => action());
++  }
++}
+diff --git a/app/lib/state/agent_backends_scan_state.dart b/app/lib/state/agent_backends_scan_state.dart
+index 0fd66ac9a..77c96beea 100644
+--- a/app/lib/state/agent_backends_scan_state.dart
++++ b/app/lib/state/agent_backends_scan_state.dart
+@@ -13,6 +13,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
+ import '../l10n/l10n.dart';
++import '../startup/startup_phase.dart';
+ import 'agent_backend_state.dart';
+ import 'agent_known_state.dart';
+ import 'agent_live_state.dart';
+@@ -64,7 +65,10 @@ String agentDetectErrorReason(L10n l10n, Object error) {
+ }
+ 
+ /// Clock used for scan cooldown checks; overridable in tests.
+-final agentScanClockProvider = Provider<DateTime Function()>((_) => () => clock.now());
++final agentScanClockProvider = Provider<DateTime Function()>(
++  (_) =>
++      () => clock.now(),
++);
+ 
+ /// Container-scoped in-memory SWR snapshot cache keyed by `<hostKind>.<hostId>`.
+ final _agentBackendsMemoryCacheProvider = Provider<Map<String, AgentBackendsSnapshot>>((_) => {});
+@@ -207,12 +211,12 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+     if (connection == null || !connection.client.canReachAgentBackends) return;
+     _activated = true;
+     final gen = _generation;
+-    unawaited(
+-      Future.microtask(() async {
+-        if (!ref.mounted || gen != _generation) return;
+-        await _runScan(force: false, allowSwr: true);
+-      }),
+-    );
++    // Detecting an ACP agent starts its executable. Let the page paint first
++    // and probe asynchronously instead of competing with the first frame.
++    StartupPhase.afterCurrentFrame(() {
++      if (!ref.mounted || gen != _generation) return;
++      unawaited(_runScan(force: false, allowSwr: true));
++    });
+   }
+ 
+   /// Quietly re-scans if activated, idle, and past [cooldown].
+@@ -412,11 +416,7 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+         if (!ref.mounted || gen != _generation) return;
+       }
+ 
+-      state = state.copyWith(
+-        loading: state.snapshot == null,
+-        rescanning: true,
+-        clearError: state.snapshot == null,
+-      );
++      state = state.copyWith(loading: state.snapshot == null, rescanning: true, clearError: state.snapshot == null);
+ 
+       final phase1 = await _fetchPhase1(connection, force: force);
+       if (!ref.mounted || gen != _generation) return;
+@@ -557,12 +557,7 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+     required int generation,
+   }) async {
+     try {
+-      final response = await connection.client.agentBackends(
+-        lang: _scanLang,
+-        refresh: force,
+-        only: [id],
+-        wsl: false,
+-      );
++      final response = await connection.client.agentBackends(lang: _scanLang, refresh: force, only: [id], wsl: false);
+       if (!ref.mounted || generation != _generation) return;
+       final current = state.snapshot;
+       if (current == null) return;
+@@ -570,8 +565,8 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+       final item = rawItem == null
+           ? null
+           : (rawItem.wslMatches.isEmpty && current.wsl?.enabled == true
+-              ? _withWslMatches(rawItem, _matchesForBackend(current.wsl, rawItem.id))
+-              : rawItem);
++                ? _withWslMatches(rawItem, _matchesForBackend(current.wsl, rawItem.id))
++                : rawItem);
+       var updated = item != null ? _replaceBackend(current, item) : _markProbeFailed(current, id, null);
+       if (response.wsl case final wsl?) {
+         updated = _applyWslSnapshot(updated, wsl);
+@@ -580,12 +575,7 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+         updated = updated.copyWith(live: response.live);
+       }
+       final nextProbing = {...state.probingIds}..remove(id);
+-      state = state.copyWith(
+-        snapshot: updated,
+-        probingIds: nextProbing,
+-        fromCache: false,
+-        clearError: true,
+-      );
++      state = state.copyWith(snapshot: updated, probingIds: nextProbing, fromCache: false, clearError: true);
+       ref.read(knownAgentsProvider.notifier).keep(updated.backends);
+     } catch (error) {
+       if (!ref.mounted || generation != _generation) return;
+@@ -594,22 +584,14 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+       final detail = error is DshException ? error.message : '$error';
+       final updated = _markProbeFailed(current, id, detail);
+       final nextProbing = {...state.probingIds}..remove(id);
+-      state = state.copyWith(
+-        snapshot: updated,
+-        probingIds: nextProbing,
+-        fromCache: false,
+-      );
++      state = state.copyWith(snapshot: updated, probingIds: nextProbing, fromCache: false);
+     }
+   }
+ 
+   /// Dedicated Phase 2 WSL scan (`only: [], wsl: true`) so running distros are
+   /// refreshed even when no native CLI needs probing and without blocking
+   /// per-backend CLI probes. Rebuilds `wslMatches` across ALL backends.
+-  Future<void> _probeWsl(
+-    HostConnection connection, {
+-    required bool force,
+-    required int generation,
+-  }) async {
++  Future<void> _probeWsl(HostConnection connection, {required bool force, required int generation}) async {
+     try {
+       final response = await connection.client.agentBackends(
+         lang: _scanLang,
+@@ -657,23 +639,23 @@ class AgentBackendsScanController extends Notifier<AgentBackendsScanState> {
+       for (final distro in wsl.distros) {
+         for (final cli in distro.clis) {
+           if (cli.backendId.isEmpty) continue;
+-          byBackend.putIfAbsent(cli.backendId, () => []).add(
+-            AgentWslMatch(
+-              distro: distro.name,
+-              executablePath: cli.executablePath,
+-              version: cli.version,
+-              source: cli.source,
+-              state: distro.state,
+-            ),
+-          );
++          byBackend
++              .putIfAbsent(cli.backendId, () => [])
++              .add(
++                AgentWslMatch(
++                  distro: distro.name,
++                  executablePath: cli.executablePath,
++                  version: cli.version,
++                  source: cli.source,
++                  state: distro.state,
++                ),
++              );
+         }
+       }
+     }
+     return snapshot.copyWith(
+       wsl: wsl,
+-      backends: [
+-        for (final backend in snapshot.backends) _withWslMatches(backend, byBackend[backend.id] ?? const []),
+-      ],
++      backends: [for (final backend in snapshot.backends) _withWslMatches(backend, byBackend[backend.id] ?? const [])],
+     );
+   }
+ 
+diff --git a/app/lib/ui/shell/root_gate.dart b/app/lib/ui/shell/root_gate.dart
+index 53b05cafa..fca857fd5 100644
+--- a/app/lib/ui/shell/root_gate.dart
++++ b/app/lib/ui/shell/root_gate.dart
+@@ -17,6 +17,7 @@ import '../../diagnostics/automatic_diagnostics.dart';
+ import '../../runtime/runtime_bridge.dart';
+ import '../../runtime/runtime_state.dart';
+ import '../../share_code/guest_fs.dart';
++import '../../startup/startup_phase.dart';
+ import '../../state/android_features.dart';
+ import '../../state/app_mode_state.dart';
+ import '../../state/engine_control.dart';
+@@ -519,6 +520,7 @@ class _RootGateState extends ConsumerState<RootGate> {
+       _launchReady = true;
+       WidgetsBinding.instance.addPostFrameCallback((_) {
+         StartupTrace.mark('first page');
++        StartupPhase.markFirstPage();
+         final launch = LaunchController.active.value;
+         if (launch == null) return StartupTrace.finished();
+         launch.ready();
+@@ -537,12 +539,32 @@ class _RootGateState extends ConsumerState<RootGate> {
+ }
+ 
+ /// Shown for the few hundred ms before settings and runtime status arrive. Same
+-/// colour as the Android launch window; the mark fades in only if loading is slow.
+-class _Splash extends StatefulWidget {
++/// colour as the Android launch window; drawn with a plain gradient and the
++/// mark so the first frame needs no blur shaders or wallpaper work.
++class _Splash extends StatelessWidget {
+   const _Splash();
+ 
+   @override
+-  State<_Splash> createState() => _SplashState();
++  Widget build(BuildContext context) {
++    final surfaces = DshSurfaces.maybeOf(context);
++    return AnnotatedRegion<SystemUiOverlayStyle>(
++      value: dshSystemOverlay(Theme.of(context).brightness),
++      child: DecoratedBox(
++        decoration: surfaces == null
++            ? BoxDecoration(color: Theme.of(context).scaffoldBackgroundColor)
++            : BoxDecoration(
++                gradient: LinearGradient(
++                  begin: Alignment.topCenter,
++                  end: Alignment.bottomCenter,
++                  colors: [surfaces.backdropTop, surfaces.backdropBottom],
++                ),
++              ),
++        child: const Center(
++          child: Column(mainAxisSize: MainAxisSize.min, children: [BrandMark(size: 64, tile: true), _ResetFinishing()]),
++        ),
++      ),
++    );
++  }
+ }
+ 
+ /// HarmonyOS finishes a reset as the app opens, before the first status: a
+@@ -562,41 +584,3 @@ class _ResetFinishing extends ConsumerWidget {
+     );
+   }
+ }
+-
+-class _SplashState extends State<_Splash> {
+-  bool _visible = false;
+-  Timer? _timer;
+-
+-  @override
+-  void initState() {
+-    super.initState();
+-    _timer = Timer(const Duration(milliseconds: 400), () {
+-      if (mounted) setState(() => _visible = true);
+-    });
+-  }
+-
+-  @override
+-  void dispose() {
+-    _timer?.cancel();
+-    super.dispose();
+-  }
+-
+-  @override
+-  Widget build(BuildContext context) {
+-    return AnnotatedRegion<SystemUiOverlayStyle>(
+-      value: dshSystemOverlay(Theme.of(context).brightness),
+-      child: AppBackdrop(
+-        child: Center(
+-          child: AnimatedOpacity(
+-            opacity: _visible ? 1 : 0,
+-            duration: AppMotion.of(context, AppMotion.slow),
+-            child: const Column(
+-              mainAxisSize: MainAxisSize.min,
+-              children: [BrandMark(size: 64, tile: true), _ResetFinishing()],
+-            ),
+-          ),
+-        ),
+-      ),
+-    );
+-  }
+-}
+diff --git a/app/linux/CMakeLists.txt b/app/linux/CMakeLists.txt
+index 309315cb2..58a7b561a 100644
+--- a/app/linux/CMakeLists.txt
++++ b/app/linux/CMakeLists.txt
+@@ -73,6 +73,13 @@ set_target_properties(${BINARY_NAME}
+ # them to the application.
+ include(flutter/generated_plugins.cmake)
+ 
++# tray_manager still constructs its AppIndicator with app_indicator_new, which
++# newer libayatana-appindicator marks deprecated; keep the plugin buildable
++# under the template's -Werror.
++if(TARGET tray_manager_plugin)
++  target_compile_options(tray_manager_plugin PRIVATE -Wno-error=deprecated-declarations)
++endif()
++
+ 
+ # === Installation ===
+ # By default, "installing" just makes a relocatable bundle in the build
+diff --git a/app/linux/runner/my_application.cc b/app/linux/runner/my_application.cc
+index e7b14577b..38012ec93 100644
+--- a/app/linux/runner/my_application.cc
++++ b/app/linux/runner/my_application.cc
+@@ -1,6 +1,9 @@
+ #include "my_application.h"
+ 
+ #include <flutter_linux/flutter_linux.h>
++#include <gio/gio.h>
++#include <glib/gstdio.h>
++#include <unistd.h>
+ #ifdef GDK_WINDOWING_X11
+ #include <gdk/gdkx.h>
+ #endif
+@@ -72,15 +75,24 @@ void apply_window_background(GtkWindow* window, const char* color_hex) {
+       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION - 1);
+ }
+ 
+-void load_window_icon(GtkWindow* window) {
++gchar* find_app_icon_path() {
+   g_autofree gchar* exe_path = g_file_read_link("/proc/self/exe", nullptr);
+   if (exe_path == nullptr) {
+-    return;
++    return nullptr;
+   }
+   g_autofree gchar* exe_dir = g_path_get_dirname(exe_path);
+-  g_autofree gchar* icon_path = g_build_filename(
++  gchar* icon_path = g_build_filename(
+       exe_dir, "data", "flutter_assets", "desktop", "app_icon.png", nullptr);
+   if (!g_file_test(icon_path, G_FILE_TEST_IS_REGULAR)) {
++    g_free(icon_path);
++    return nullptr;
++  }
++  return icon_path;
++}
++
++void load_window_icon(GtkWindow* window) {
++  g_autofree gchar* icon_path = find_app_icon_path();
++  if (icon_path == nullptr) {
+     return;
+   }
+   g_autoptr(GError) error = nullptr;
+@@ -95,16 +107,319 @@ void load_window_icon(GtkWindow* window) {
+   }
+ }
+ 
++// Fontconfig scans every installed font face the first time Flutter lays out
++// text. A couple of large legacy/script font packs (hundreds or thousands of
++// faces) make that take tens of seconds on slow disks. If a font directory is
++// unusually large, point fontconfig at a generated config that keeps the
++// regular system and user font directories but skips those huge packs.
++constexpr guint kMaxFontFilesPerSystemDir = 200;
++
++gboolean has_font_extension(const char* name) {
++  static const char* const kExtensions[] = {
++      ".ttf", ".otf", ".ttc", ".otc", ".pfb", ".pfa",
++      ".pcf", ".pcf.gz", ".pcf.z", ".bdf", ".dfont"};
++  g_autofree gchar* lower = g_ascii_strdown(name, -1);
++  for (const char* extension : kExtensions) {
++    if (g_str_has_suffix(lower, extension)) {
++      return TRUE;
++    }
++  }
++  return FALSE;
++}
++
++void append_xml_escaped(GString* out, const char* text) {
++  for (const char* p = text; *p != '\0'; ++p) {
++    switch (*p) {
++      case '&':
++        g_string_append(out, "&amp;");
++        break;
++      case '<':
++        g_string_append(out, "&lt;");
++        break;
++      case '>':
++        g_string_append(out, "&gt;");
++        break;
++      case '"':
++        g_string_append(out, "&quot;");
++        break;
++      case '\'':
++        g_string_append(out, "&apos;");
++        break;
++      default:
++        g_string_append_c(out, *p);
++        break;
++    }
++  }
++}
++
++struct FontDirScan {
++  GPtrArray* dirs;
++  GPtrArray* extra_files;
++  guint included_files;
++  guint excluded_dirs;
++};
++
++void scan_system_font_dirs(const char* path, FontDirScan* scan, guint depth) {
++  if (depth > 6) {
++    return;
++  }
++  g_autoptr(GFile) dir_file = g_file_new_for_path(path);
++  g_autoptr(GError) error = nullptr;
++  g_autoptr(GFileEnumerator) enumerator = g_file_enumerate_children(
++      dir_file,
++      G_FILE_ATTRIBUTE_STANDARD_NAME "," G_FILE_ATTRIBUTE_STANDARD_TYPE,
++      G_FILE_QUERY_INFO_NONE, nullptr, &error);
++  if (enumerator == nullptr) {
++    return;
++  }
++  g_autoptr(GPtrArray) children = g_ptr_array_new_with_free_func(g_free);
++  g_autoptr(GPtrArray) candidates = g_ptr_array_new_with_free_func(g_free);
++  guint files = 0;
++  while (GFileInfo* info =
++             g_file_enumerator_next_file(enumerator, nullptr, nullptr)) {
++    const char* name = g_file_info_get_name(info);
++    GFileType type = g_file_info_get_file_type(info);
++    if (type == G_FILE_TYPE_DIRECTORY) {
++      g_ptr_array_add(children, g_build_filename(path, name, nullptr));
++    } else if (type == G_FILE_TYPE_REGULAR && has_font_extension(name)) {
++      if (files <= kMaxFontFilesPerSystemDir) {
++        ++files;
++      }
++      g_autofree gchar* lower = g_ascii_strdown(name, -1);
++      if (g_strstr_len(lower, -1, "emoji") != nullptr ||
++          g_strstr_len(lower, -1, "symbol") != nullptr) {
++        g_ptr_array_add(candidates, g_build_filename(path, name, nullptr));
++      }
++    }
++    g_object_unref(info);
++  }
++  if (files > 0) {
++    if (files > kMaxFontFilesPerSystemDir) {
++      ++scan->excluded_dirs;
++      for (guint i = 0; i < candidates->len; ++i) {
++        g_ptr_array_add(scan->extra_files,
++                        g_strdup(static_cast<const char*>(
++                            g_ptr_array_index(candidates, i))));
++      }
++    } else if (children->len == 0) {
++      g_ptr_array_add(scan->dirs, g_strdup(path));
++      scan->included_files += files;
++    }
++  }
++  for (guint i = 0; i < children->len; ++i) {
++    scan_system_font_dirs(
++        static_cast<const char*>(g_ptr_array_index(children, i)), scan,
++        depth + 1);
++  }
++}
++
++void prepare_fontconfig() {
++  if (g_getenv("FONTCONFIG_FILE") != nullptr) {
++    return;
++  }
++  FontDirScan scan = {g_ptr_array_new_with_free_func(g_free),
++                      g_ptr_array_new_with_free_func(g_free), 0, 0};
++  const char* roots[] = {"/usr/share/fonts", "/usr/local/share/fonts",
++                         "/usr/share/X11/fonts"};
++  for (const char* root : roots) {
++    scan_system_font_dirs(root, &scan, 0);
++  }
++  if (scan.excluded_dirs == 0 || scan.included_files == 0) {
++    g_ptr_array_free(scan.dirs, TRUE);
++    g_ptr_array_free(scan.extra_files, TRUE);
++    return;
++  }
++
++  const gchar* runtime_dir = g_get_user_runtime_dir();
++  if (runtime_dir == nullptr) {
++    runtime_dir = g_get_tmp_dir();
++  }
++  g_autofree gchar* extra_dir =
++      g_build_filename(runtime_dir, "dsh-go-fonts-extra", nullptr);
++  gboolean has_extra_fonts = FALSE;
++  if (scan.extra_files->len > 0) {
++    g_mkdir_with_parents(extra_dir, 0700);
++    GDir* existing = g_dir_open(extra_dir, 0, nullptr);
++    if (existing != nullptr) {
++      while (const gchar* name = g_dir_read_name(existing)) {
++        g_autofree gchar* entry = g_build_filename(extra_dir, name, nullptr);
++        g_unlink(entry);
++      }
++      g_dir_close(existing);
++    }
++    for (guint i = 0; i < scan.extra_files->len; ++i) {
++      const gchar* source =
++          static_cast<const gchar*>(g_ptr_array_index(scan.extra_files, i));
++      g_autofree gchar* base = g_path_get_basename(source);
++      g_autofree gchar* link_name = g_strdup_printf("%u-%s", i, base);
++      g_autofree gchar* link_path =
++          g_build_filename(extra_dir, link_name, nullptr);
++      if (symlink(source, link_path) == 0) {
++        has_extra_fonts = TRUE;
++      } else {
++        g_warning("Failed to link extra font %s", source);
++      }
++    }
++  }
++
++  GString* xml = g_string_new(
++      "<?xml version=\"1.0\"?>\n"
++      "<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n"
++      "<fontconfig>\n"
++      "  <include ignore_missing=\"yes\">/etc/fonts/conf.d</include>\n"
++      "  <cachedir prefix=\"xdg\">fontconfig</cachedir>\n"
++      "  <cachedir>/var/cache/fontconfig</cachedir>\n");
++  g_autofree gchar* user_data_fonts =
++      g_build_filename(g_get_user_data_dir(), "fonts", nullptr);
++  g_autofree gchar* user_home_fonts =
++      g_build_filename(g_get_home_dir(), ".fonts", nullptr);
++  const gchar* user_dirs[] = {user_data_fonts, user_home_fonts};
++  for (const gchar* user_dir : user_dirs) {
++    if (g_file_test(user_dir, G_FILE_TEST_IS_DIR)) {
++      g_string_append(xml, "  <dir>");
++      append_xml_escaped(xml, user_dir);
++      g_string_append(xml, "</dir>\n");
++    }
++  }
++  for (guint i = 0; i < scan.dirs->len; ++i) {
++    g_string_append(xml, "  <dir>");
++    append_xml_escaped(
++        xml, static_cast<const char*>(g_ptr_array_index(scan.dirs, i)));
++    g_string_append(xml, "</dir>\n");
++  }
++  if (has_extra_fonts) {
++    g_string_append(xml, "  <dir>");
++    append_xml_escaped(xml, extra_dir);
++    g_string_append(xml, "</dir>\n");
++  }
++  g_string_append(xml, "</fontconfig>\n");
++
++  g_autofree gchar* config_path =
++      g_build_filename(runtime_dir, "dsh-go-fonts.conf", nullptr);
++  g_autoptr(GError) error = nullptr;
++  gboolean written =
++      g_file_set_contents(config_path, xml->str, xml->len, &error);
++  if (written) {
++    g_setenv("FONTCONFIG_FILE", config_path, TRUE);
++  } else if (error != nullptr) {
++    g_warning("Failed to prepare fontconfig: %s", error->message);
++  }
++  g_string_free(xml, TRUE);
++  g_ptr_array_free(scan.dirs, TRUE);
++  g_ptr_array_free(scan.extra_files, TRUE);
++}
++
+ }  // namespace
+ 
+ struct _MyApplication {
+   GtkApplication parent_instance;
+   char** dart_entrypoint_arguments;
+   gboolean start_minimized;
++  GtkWindow* window;
++  GtkWindow* splash_window;
++  guint splash_timer;
++  FlMethodChannel* startup_channel;
+ };
+ 
+ G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+ 
++static void destroy_splash(MyApplication* self) {
++  if (self->splash_timer != 0) {
++    g_source_remove(self->splash_timer);
++    self->splash_timer = 0;
++  }
++  if (self->splash_window != nullptr) {
++    GtkWidget* splash = GTK_WIDGET(self->splash_window);
++    self->splash_window = nullptr;
++    gtk_widget_destroy(splash);
++  }
++}
++
++static void show_splash(MyApplication* self, const char* backdrop_hex) {
++  if (self->splash_window != nullptr) {
++    return;
++  }
++  GtkWindow* splash = GTK_WINDOW(
++      gtk_application_window_new(GTK_APPLICATION(self)));
++  gtk_window_set_title(splash, kWindowTitle);
++  gtk_window_set_resizable(splash, FALSE);
++  gtk_window_set_default_size(splash, 300, 210);
++  gtk_window_set_position(splash, GTK_WIN_POS_CENTER);
++  gtk_window_set_accept_focus(splash, FALSE);
++  gtk_window_set_focus_on_map(splash, FALSE);
++  gtk_window_set_skip_taskbar_hint(splash, TRUE);
++  gtk_window_set_skip_pager_hint(splash, TRUE);
++  gtk_window_set_type_hint(splash, GDK_WINDOW_TYPE_HINT_SPLASHSCREEN);
++  // An empty custom titlebar keeps GTK in charge of the surface (so the
++  // compositor does not add its own titlebar) without drawing any chrome.
++  GtkWidget* titlebar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
++  gtk_widget_set_size_request(titlebar, 0, 0);
++  gtk_widget_show(titlebar);
++  gtk_window_set_titlebar(splash, titlebar);
++  apply_window_background(splash, backdrop_hex);
++  GtkWidget* fixed = gtk_fixed_new();
++  gtk_widget_set_size_request(fixed, 300, 210);
++  g_autofree gchar* icon_path = find_app_icon_path();
++  if (icon_path != nullptr) {
++    g_autoptr(GError) error = nullptr;
++    g_autoptr(GdkPixbuf) pixbuf =
++        gdk_pixbuf_new_from_file(icon_path, &error);
++    if (pixbuf != nullptr) {
++      g_autoptr(GdkPixbuf) scaled =
++          gdk_pixbuf_scale_simple(pixbuf, 96, 96, GDK_INTERP_BILINEAR);
++      GtkWidget* image = gtk_image_new_from_pixbuf(scaled);
++      gtk_widget_show(image);
++      gtk_fixed_put(GTK_FIXED(fixed), image, 102, 57);
++    } else if (error != nullptr) {
++      g_warning("Failed to load splash icon: %s", error->message);
++    }
++  }
++  gtk_widget_show(fixed);
++  gtk_container_add(GTK_CONTAINER(splash), fixed);
++  gtk_widget_show_all(GTK_WIDGET(splash));
++  self->splash_window = splash;
++}
++
++static gboolean splash_timeout_cb(gpointer data) {
++  MyApplication* self = MY_APPLICATION(data);
++  self->splash_timer = 0;
++  const char* backdrop_hex =
++      prefers_dark_theme() ? kDarkBackdropHex : kLightBackdropHex;
++  show_splash(self, backdrop_hex);
++  return G_SOURCE_REMOVE;
++}
++
++static void show_main_window(MyApplication* self) {
++  if (self->window == nullptr || self->start_minimized) {
++    return;
++  }
++  if (!gtk_widget_get_visible(GTK_WIDGET(self->window))) {
++    gtk_widget_show(GTK_WIDGET(self->window));
++  }
++  gtk_window_present(self->window);
++}
++
++static void startup_method_call_cb(FlMethodChannel* channel,
++                                   FlMethodCall* method_call,
++                                   gpointer user_data) {
++  MyApplication* self = MY_APPLICATION(user_data);
++  if (g_strcmp0(fl_method_call_get_name(method_call), "firstPage") == 0) {
++    destroy_splash(self);
++    show_main_window(self);
++    g_autoptr(GError) error = nullptr;
++    if (!fl_method_call_respond_success(method_call, nullptr, &error)) {
++      g_warning("Failed to answer startup firstPage: %s",
++                error != nullptr ? error->message : "unknown error");
++    }
++    return;
++  }
++  g_autoptr(GError) error = nullptr;
++  if (!fl_method_call_respond_not_implemented(method_call, &error)) {
++    g_warning("Failed to answer startup call: %s",
++              error != nullptr ? error->message : "unknown error");
++  }
++}
++
+ // Called when first Flutter frame received.
+ static void first_frame_cb(MyApplication* self, FlView* view) {
+   // Respect XDG autostart `dsh_go --minimized`: DesktopWindow.init() owns
+@@ -112,7 +427,16 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
+   if (self->start_minimized) {
+     return;
+   }
+-  gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
++  if (self->splash_window != nullptr) {
++    // Keep the already-painted splash up while Flutter builds the first page.
++    return;
++  }
++  // Fast start: no splash was needed, so reveal the window now.
++  if (self->splash_timer != 0) {
++    g_source_remove(self->splash_timer);
++    self->splash_timer = 0;
++  }
++  show_main_window(self);
+ }
+ 
+ // Implements GApplication::activate.
+@@ -123,16 +447,23 @@ static void my_application_activate(GApplication* application) {
+     // Single-instance handoff: a second launch brings the primary window back
+     // (including when hidden to the tray) instead of opening a duplicate window
+     // that shares and would tear down the same local agent host on quit.
+-    GtkWindow* existing = GTK_WINDOW(windows->data);
+-    if (!gtk_widget_get_visible(GTK_WIDGET(existing))) {
+-      gtk_widget_show(GTK_WIDGET(existing));
++    if (self->splash_window != nullptr) {
++      gtk_window_present(self->splash_window);
++      return;
++    }
++    for (GList* item = windows; item != nullptr; item = item->next) {
++      GtkWindow* existing = GTK_WINDOW(item->data);
++      if (!gtk_widget_get_visible(GTK_WIDGET(existing))) {
++        gtk_widget_show(GTK_WIDGET(existing));
++      }
++      gtk_window_deiconify(existing);
++      gtk_window_present(existing);
++      return;
+     }
+-    gtk_window_deiconify(existing);
+-    gtk_window_present(existing);
+-    return;
+   }
+   GtkWindow* window =
+       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
++  self->window = window;
+ 
+   // Keep a GtkHeaderBar on GNOME/Wayland so window_manager's
+   // TitleBarStyle.hidden hides the bar while preserving CSD shadow and resize
+@@ -172,6 +503,10 @@ static void my_application_activate(GApplication* application) {
+       prefers_dark_theme() ? kDarkBackdropHex : kLightBackdropHex;
+   apply_window_background(window, backdrop_hex);
+ 
++  if (!self->start_minimized) {
++    self->splash_timer = g_timeout_add(120, splash_timeout_cb, self);
++  }
++
+   g_autoptr(FlDartProject) project = fl_dart_project_new();
+   fl_dart_project_set_dart_entrypoint_arguments(
+       project, self->dart_entrypoint_arguments);
+@@ -191,6 +526,14 @@ static void my_application_activate(GApplication* application) {
+ 
+   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+ 
++  FlBinaryMessenger* messenger =
++      fl_engine_get_binary_messenger(fl_view_get_engine(view));
++  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
++  self->startup_channel = fl_method_channel_new(
++      messenger, "dsh/startup", FL_METHOD_CODEC(codec));
++  fl_method_channel_set_method_call_handler(
++      self->startup_channel, startup_method_call_cb, self, nullptr);
++
+   gtk_widget_grab_focus(GTK_WIDGET(view));
+ }
+ 
+@@ -230,12 +573,15 @@ static void my_application_startup(GApplication* application) {
+ 
+ // Implements GApplication::shutdown.
+ static void my_application_shutdown(GApplication* application) {
++  destroy_splash(MY_APPLICATION(application));
+   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
+ }
+ 
+ // Implements GObject::dispose.
+ static void my_application_dispose(GObject* object) {
+   MyApplication* self = MY_APPLICATION(object);
++  destroy_splash(self);
++  g_clear_object(&self->startup_channel);
+   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
+ }
+@@ -249,13 +595,19 @@ static void my_application_class_init(MyApplicationClass* klass) {
+   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
+ }
+ 
+-static void my_application_init(MyApplication* self) {}
++static void my_application_init(MyApplication* self) {
++  self->window = nullptr;
++  self->splash_window = nullptr;
++  self->splash_timer = 0;
++  self->startup_channel = nullptr;
++}
+ 
+ MyApplication* my_application_new() {
+   // Set the program name to the application ID, which helps various systems
+   // like GTK and desktop environments map this running application to its
+   // corresponding .desktop file (StartupWMClass=io.github.ccch1mneyyy.dsh_go).
+   g_set_prgname(APPLICATION_ID);
++  prepare_fontconfig();
+ 
+ #if GLIB_CHECK_VERSION(2, 74, 0)
+   constexpr GApplicationFlags kApplicationFlags = G_APPLICATION_DEFAULT_FLAGS;

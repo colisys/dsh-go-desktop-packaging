@@ -1,0 +1,85 @@
+diff -ruN a/connectivity_plus-7.3.2/macos/connectivity_plus/Sources/connectivity_plus/PathMonitorConnectivityProvider.swift b/connectivity_plus-7.3.2/macos/connectivity_plus/Sources/connectivity_plus/PathMonitorConnectivityProvider.swift
+--- a/connectivity_plus-7.3.2/macos/connectivity_plus/Sources/connectivity_plus/PathMonitorConnectivityProvider.swift
++++ b/connectivity_plus-7.3.2/macos/connectivity_plus/Sources/connectivity_plus/PathMonitorConnectivityProvider.swift
+@@ -26,9 +26,6 @@
+       if path.usesInterfaceType(.other) {
+         types.append(.other)
+       }
+-      if #available(macOS 26.0, *), path.isUltraConstrained {
+-        types.append(.satellite)
+-      }
+     }
+     
+     return types.isEmpty ? [.none] : types
+diff -ruN a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/AudioUtils.h b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/AudioUtils.h
+--- a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/AudioUtils.h
++++ b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/AudioUtils.h
+@@ -1,3 +1,5 @@
++#import <TargetConditionals.h>
++
+ #if TARGET_OS_IPHONE
+ 
+ #import <WebRTC/WebRTC.h>
+diff -ruN a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRPScreenRecorder.h b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRPScreenRecorder.h
+--- a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRPScreenRecorder.h
++++ b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRPScreenRecorder.h
+@@ -1,3 +1,5 @@
++#import <TargetConditionals.h>
++
+ #if TARGET_OS_IPHONE
+ #import <WebRTC/WebRTC.h>
+ @interface FlutterRPScreenRecorder : RTCVideoCapturer
+diff -ruN a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRTCFrameCapturer.h b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRTCFrameCapturer.h
+--- a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRTCFrameCapturer.h
++++ b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRTCFrameCapturer.h
+@@ -1,3 +1,5 @@
++#import <TargetConditionals.h>
++
+ #import <WebRTC/WebRTC.h>
+ 
+ #if TARGET_OS_IPHONE
+diff -ruN a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRTCVideoPlatformViewController.h b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRTCVideoPlatformViewController.h
+--- a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRTCVideoPlatformViewController.h
++++ b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterRTCVideoPlatformViewController.h
+@@ -1,3 +1,5 @@
++#import <TargetConditionals.h>
++
+ #import "FlutterRTCVideoPlatformTypes.h"
+ 
+ #import <WebRTC/WebRTC.h>
+diff -ruN a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterWebRTCPlugin.h b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterWebRTCPlugin.h
+--- a/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterWebRTCPlugin.h
++++ b/flutter_webrtc-1.6.3/macos/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc/FlutterWebRTCPlugin.h
+@@ -1,3 +1,5 @@
++#import <TargetConditionals.h>
++
+ #if TARGET_OS_IPHONE
+ #import <Flutter/Flutter.h>
+ #elif TARGET_OS_OSX
+diff -ruN a/shared_preferences_foundation-2.6.1/darwin/shared_preferences_foundation/Sources/shared_preferences_foundation/messages.g.swift b/shared_preferences_foundation-2.6.1/darwin/shared_preferences_foundation/Sources/shared_preferences_foundation/messages.g.swift
+--- a/shared_preferences_foundation-2.6.1/darwin/shared_preferences_foundation/Sources/shared_preferences_foundation/messages.g.swift
++++ b/shared_preferences_foundation-2.6.1/darwin/shared_preferences_foundation/Sources/shared_preferences_foundation/messages.g.swift
+@@ -30,7 +30,7 @@
+ @objc class MessagesNumberWrapper: NSObject, NSCopying {
+   @objc required init(
+     number: NSNumber,
+-    type: Int,
++    type: Int
+   ) {
+     self.number = number
+     self.type = type
+@@ -354,12 +354,12 @@
+       return nil
+     }
+     return SharedPreferencesPigeonOptionsBridge(
+-      suiteName: pigeonVar_Class!.suiteName as NSString?,
++      suiteName: pigeonVar_Class!.suiteName as NSString?
+     )
+   }
+   func toSwift() -> SharedPreferencesPigeonOptions {
+     return SharedPreferencesPigeonOptions(
+-      suiteName: suiteName as String?,
++      suiteName: suiteName as String?
+     )
+   }
+ }

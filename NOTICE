@@ -1,0 +1,16 @@
+This repository contains patches and build tooling for DSH Go.
+
+Upstream project: https://github.com/ccch1mneyyy/dsh-go
+Upstream copyright: the DSH Go contributors.
+Upstream license: GNU Affero General Public License v3.0 (AGPL-3.0), see LICENSE.
+
+The numbered source patches under `patches/<upstream-tag>/` contain context from
+and modify upstream AGPL-3.0 source code, so the patches and this repository are
+distributed under AGPL-3.0 as a derivative work. The corresponding source of a
+built package is the upstream tag plus the matching numbered source patches
+used for that build, applied in ascending order.
+
+Brand assets: the DSH Go name, logo and mascots are excluded from AGPL-3.0 by
+the upstream ASSETS.md. Builds produced here reuse the upstream name and icon;
+replace them or obtain authorization from the upstream author before publicly
+publishing modified or derivative builds.

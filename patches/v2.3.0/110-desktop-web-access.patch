@@ -1,0 +1,303 @@
+diff --git a/app/lib/desktop/dsh_presence.dart b/app/lib/desktop/dsh_presence.dart
+index 5384a3c0b..aa3bcb102 100644
+--- a/app/lib/desktop/dsh_presence.dart
++++ b/app/lib/desktop/dsh_presence.dart
+@@ -7,17 +7,26 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ @immutable
+ class DshPresence {
+-  const DshPresence({this.installed = false, this.version, this.running = false});
++  const DshPresence({this.installed = false, this.version, this.running = false, this.port, this.token});
+ 
+   factory DshPresence.fromJson(Map<String, Object?> json) => DshPresence(
+     installed: json['installed'] == true,
+     version: json['version'] is String ? json['version'] as String : null,
+     running: json['running'] == true,
++    port: json['port'] is int ? json['port'] as int : null,
++    token: json['token'] is String ? json['token'] as String : null,
+   );
+ 
+   final bool installed;
+   final String? version;
+   final bool running;
++  final int? port;
++  final String? token;
++
++  /// This computer's DSH Web launch URL while it runs; tokens rotate on restart.
++  Uri? get webUri => running && port != null && token != null
++      ? Uri(scheme: 'http', host: '127.0.0.1', port: port, path: '/', queryParameters: {'token': token!})
++      : null;
+ }
+ 
+ abstract class DshPresenceController extends AsyncNotifier<DshPresence?> {
+diff --git a/app/lib/desktop/local_computer.dart b/app/lib/desktop/local_computer.dart
+index b781a0e5d..c04138874 100644
+--- a/app/lib/desktop/local_computer.dart
++++ b/app/lib/desktop/local_computer.dart
+@@ -802,8 +802,13 @@ class LocalDshPresence extends DshPresenceController {
+     return found;
+   }
+ 
+-  static DshPresence _presence(DshOnComputer found) =>
+-      DshPresence(installed: found.installed, version: found.version, running: found.running);
++  static DshPresence _presence(DshOnComputer found) => DshPresence(
++    installed: found.installed,
++    version: found.version,
++    running: found.running,
++    port: found.port,
++    token: found.token,
++  );
+ 
+   @override
+   Future<void> start() => _do((connection) => connection.startDshOnComputer());
+diff --git a/app/lib/ui/web/dsh_web_launcher.dart b/app/lib/ui/web/dsh_web_launcher.dart
+index 389f91c0f..1b5ddf974 100644
+--- a/app/lib/ui/web/dsh_web_launcher.dart
++++ b/app/lib/ui/web/dsh_web_launcher.dart
+@@ -1,7 +1,12 @@
++import 'dart:async';
++
+ import 'package:dsh_remote/dsh_remote.dart' show RemoteHostSession, RemoteTunnelCarrier;
+ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:url_launcher/url_launcher.dart';
++import 'package:webview_flutter/webview_flutter.dart' show WebViewPlatform;
+ 
++import '../../desktop/dsh_presence.dart' show dshPresenceProvider;
+ import '../../l10n/l10n.dart';
+ import '../../remote/ssh/ssh_link.dart';
+ import '../../state/android_features.dart';
+@@ -54,6 +59,30 @@ final class NoDshWeb extends DshWebAccess {
+   final String reason;
+ }
+ 
++/// 这台电脑: DSH Web managed by the desktop host, on its loopback port.
++/// macOS embeds it in a WebView; platforms without a WebView open the browser.
++final class ComputerDshWeb extends DshWebAccess {
++  const ComputerDshWeb(this.url, this.hostName);
++  final Uri url;
++  final String hostName;
++}
++
++/// Whether this build has a WebView implementation for DSH Web.
++bool get dshWebEmbedded => WebViewPlatform.instance != null;
++
++/// Opens a DSH Web launch URL in the system browser (desktop without a WebView).
++Future<void> openDshWebInBrowser(BuildContext context, Uri url) async {
++  var opened = false;
++  try {
++    opened = await launchUrl(url, mode: LaunchMode.externalApplication);
++  } on Object catch (_) {
++    opened = false;
++  }
++  if (!opened && context.mounted) {
++    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(context.l10n.webBrowserUnavailable)));
++  }
++}
++
+ /// The active host's DSH Web, if it has one the app can reach.
+ final dshWebAccessProvider = Provider.autoDispose<DshWebAccess>((ref) {
+   final host = ref.watch(activeHostProvider);
+@@ -61,7 +90,12 @@ final dshWebAccessProvider = Provider.autoDispose<DshWebAccess>((ref) {
+     case HostKind.local:
+       return const LocalDshWeb();
+     case HostKind.computer:
+-      return NoDshWeb(appL10n.webConnectHostFirst(ref.watch(hostNameProvider(host)) ?? appL10n.commonRemoteHost));
++      final name = ref.watch(hostNameProvider(host)) ?? appL10n.commonRemoteHost;
++      if (host.isThisComputer) {
++        final uri = ref.watch(dshPresenceProvider).value?.webUri;
++        if (uri != null) return ComputerDshWeb(uri, name);
++      }
++      return NoDshWeb(appL10n.webConnectHostFirst(name));
+     case HostKind.relay:
+       final os = ref.watch(operatingSystemProvider);
+       if (os != 'android' && os != 'ios') return NoDshWeb(appL10n.webRelayUnavailable);
+@@ -125,6 +159,20 @@ void openDshWeb(BuildContext context, WidgetRef ref, {DshWebTarget target = cons
+   switch (ref.read(dshWebAccessProvider)) {
+     case LocalDshWeb():
+       page = LocalWebScreen(target: target);
++    case ComputerDshWeb(:final url, :final hostName):
++      if (!dshWebEmbedded) {
++        unawaited(openDshWebInBrowser(context, url));
++        return;
++      }
++      page = WebViewPage(
++        url: url,
++        title: context.l10n.webTitle,
++        subtitle: hostName,
++        allowOpenExternal: true,
++        dshWeb: true,
++        phoneLayout: ref.read(settingsProvider).webPhoneLayout,
++        openTarget: target,
++      );
+     case SshDshWeb(:final url, :final hostName):
+       page = WebViewPage(
+         url: url,
+diff --git a/app/lib/ui/web/web_home.dart b/app/lib/ui/web/web_home.dart
+index bc16a82e4..783f04e3e 100644
+--- a/app/lib/ui/web/web_home.dart
++++ b/app/lib/ui/web/web_home.dart
+@@ -186,6 +186,20 @@ class _WebHomeState extends ConsumerState<WebHome> {
+     void onSession(String? id) => _onSession(link, id);
+     final Widget page = switch (access) {
+       LocalDshWeb() => LocalWebScreen(key: ObjectKey(link), handle: _handle, link: link, onSession: onSession),
++      ComputerDshWeb(:final url, :final hostName) when dshWebEmbedded => WebViewPage(
++        key: ValueKey((link, url, phoneLayout)),
++        url: url,
++        title: context.l10n.webTitle,
++        subtitle: hostName,
++        allowOpenExternal: true,
++        dshWeb: true,
++        phoneLayout: phoneLayout,
++        leading: _handle,
++        root: true,
++        link: link,
++        onSession: onSession,
++      ),
++      ComputerDshWeb(:final url) => _ExternalWeb(url: url, handle: _handle),
+       SshDshWeb(:final url, :final hostName) => WebViewPage(
+         // A new forward (reconnect) or layout switch: a new page.
+         key: ValueKey((link, url, phoneLayout)),
+@@ -260,6 +274,43 @@ class _PetHostState extends ConsumerState<_PetHost> {
+   }
+ }
+ 
++/// 这台电脑的 DSH Web on a platform without an embedded WebView: open it in
++/// the system browser instead of rendering a page the app cannot host.
++class _ExternalWeb extends StatelessWidget {
++  const _ExternalWeb({required this.url, required this.handle});
++
++  final Uri url;
++  final Widget Function(double size) handle;
++
++  @override
++  Widget build(BuildContext context) {
++    return AppPage(
++      title: context.l10n.commonWeb,
++      showLargeTitle: false,
++      actions: [handle(44)],
++      slivers: [
++        SliverFillRemaining(
++          hasScrollBody: false,
++          child: Padding(
++            padding: const EdgeInsets.only(bottom: 80),
++            child: Center(
++              child: EmptyView(
++                icon: AppIcons.webApp,
++                title: context.l10n.webTitle,
++                action: FilledButton(
++                  style: FilledButton.styleFrom(minimumSize: const Size(160, 44)),
++                  onPressed: () => unawaited(openDshWebInBrowser(context, url)),
++                  child: Text(context.l10n.webOpenInBrowser),
++                ),
++              ),
++            ),
++          ),
++        ),
++      ],
++    );
++  }
++}
++
+ /// The active host has no web page the app can reach right now (not yet
+ /// connected, a DSH Remote host without DSH Web, HarmonyOS over DSH Remote):
+ /// say so, with the handle's ways out at hand.
+diff --git a/app/test/desktop/dsh_web_access_test.dart b/app/test/desktop/dsh_web_access_test.dart
+new file mode 100644
+index 000000000..d3ca4326e
+--- /dev/null
++++ b/app/test/desktop/dsh_web_access_test.dart
+@@ -0,0 +1,66 @@
++// The desktop's own DSH Web access: this computer is a HostKind.computer, not
++// the on-device HostKind.local, so it must be read from the host's running DSH
++// presence (port + token) rather than always falling into "connect first".
++
++import 'package:dsh_app/desktop/dsh_presence.dart';
++import 'package:dsh_app/l10n/l10n.dart';
++import 'package:dsh_app/state/connection_state.dart';
++import 'package:dsh_app/state/hosts_state.dart' show ActiveHostController, HostRef, activeHostProvider;
++import 'package:dsh_app/ui/web/dsh_web_launcher.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++import 'support.dart';
++
++class _ThisComputerActive extends ActiveHostController {
++  @override
++  HostRef build() => HostRef.thisComputer;
++}
++
++Future<ProviderContainer> _containerWith(DshPresence presence) async {
++  final container = ProviderContainer(
++    overrides: [
++      activeHostProvider.overrideWith(_ThisComputerActive.new),
++      hostNameProvider.overrideWith((ref, host) => '这电脑'),
++      dshPresenceProvider.overrideWith(() => FakeDsh(presence)),
++    ],
++  );
++  addTearDown(container.dispose);
++  container.listen(dshPresenceProvider, (_, _) {});
++  await container.read(dshPresenceProvider.future);
++  return container;
++}
++
++void main() {
++  setUp(() => AppLocale.use(AppLocale.zhCN));
++
++  test('this computer exposes its running DSH Web with the host token', () async {
++    final container = await _containerWith(
++      const DshPresence(installed: true, running: true, port: 43191, token: 'secret'),
++    );
++    final access = container.read(dshWebAccessProvider);
++    expect(access, isA<ComputerDshWeb>());
++    final web = access as ComputerDshWeb;
++    expect(web.url.toString(), 'http://127.0.0.1:43191/?token=secret');
++    expect(web.hostName, '这电脑');
++  });
++
++  test('this computer without a running DSH still asks to connect first', () async {
++    final container = await _containerWith(const DshPresence(installed: true, running: false));
++    final access = container.read(dshWebAccessProvider);
++    expect(access, isA<NoDshWeb>());
++    expect((access as NoDshWeb).reason, appL10n.webConnectHostFirst('这电脑'));
++  });
++
++  test('DshPresence parses the host DSH endpoint and builds its launch URL', () {
++    final presence = DshPresence.fromJson({
++      'installed': true,
++      'version': '0.3.0',
++      'running': true,
++      'port': 43191,
++      'token': 'secret',
++    });
++    expect(presence.webUri.toString(), 'http://127.0.0.1:43191/?token=secret');
++    expect(DshPresence.fromJson({'running': true}).webUri, isNull);
++  });
++}
+diff --git a/app/test/desktop/local_dsh_test.dart b/app/test/desktop/local_dsh_test.dart
+index 0946422e9..52527ef7e 100644
+--- a/app/test/desktop/local_dsh_test.dart
++++ b/app/test/desktop/local_dsh_test.dart
+@@ -140,6 +140,9 @@ void main() {
+     await container.read(dshPresenceProvider.notifier).start();
+     final started = container.read(dshPresenceProvider).value!;
+     expect((started.installed, started.running), (true, true));
++    expect(started.port, isNotNull);
++    expect(started.token, 'fake-token');
++    expect(started.webUri.toString(), 'http://127.0.0.1:${started.port}/?token=fake-token');
+   }, skip: skip);
+ 
+   test('installing without a way to install keeps what was known and says why', () async {
+diff --git a/docs/design/desktop.md b/docs/design/desktop.md
+index 0a7d4e0bd..f2fb63ea6 100644
+--- a/docs/design/desktop.md
++++ b/docs/design/desktop.md
+@@ -21,7 +21,7 @@
+ 
+ 到达之后走的是同一套 HTTP 和 WebSocket 接口，所以对话、Agent、蜂巢不区分它们。
+ 
+-DSH 是可选的：`GET /dsh-go/v1/dsh` 说它在不在；`POST {"action":"start"}` 找到并启动（`dsh web --host 127.0.0.1 --port 0 --no-open --patch <数据目录>/dsh/hive.yml`，复用已连接[蜂巢插件](agent-hive.md#webdsh-加入蜂巢)的用户实例），回 `{v:1, installed, version, running, port, token}`；`{"action":"install"}` 装上。没有 DSH 的电脑照样能用其他 Agent。托管 Web 启动不改用户的 DSH 设置和密钥。桌面安装包随包携带 `runtime/bridge/dsh-go-bridge`（Linux/Windows 在 `data/bridge/`，macOS 在 `Contents/Resources/bridge/`），主机启动时经 `DSH_GO_BRIDGE_DIR` 把它按绝对路径写进 DSH overlay（DSH profile 已安装桥接时跳过），让 `dsh-go-browse-use` 等插件的原生界面在桌面本机可用。
++DSH 是可选的：`GET /dsh-go/v1/dsh` 说它在不在；`POST {"action":"start"}` 找到并启动（`dsh web --host 127.0.0.1 --port 0 --no-open --patch <数据目录>/dsh/hive.yml`，复用已连接[蜂巢插件](agent-hive.md#webdsh-加入蜂巢)的用户实例），回 `{v:1, installed, version, running, port, token}`；`{"action":"install"}` 装上。没有 DSH 的电脑照样能用其他 Agent。托管 Web 启动不改用户的 DSH 设置和密钥。桌面安装包随包携带 `runtime/bridge/dsh-go-bridge`（Linux/Windows 在 `data/bridge/`，macOS 在 `Contents/Resources/bridge/`），主机启动时经 `DSH_GO_BRIDGE_DIR` 把它按绝对路径写进 DSH overlay（DSH profile 已安装桥接时跳过），让 `dsh-go-browse-use` 等插件的原生界面在桌面本机可用。本机「打开网页版」用同一份 `port`/`token`：macOS 在 WebView 内打开，Linux/Windows 没有内嵌 WebView 时在系统浏览器打开。
+ 
+ [官方 DSH Desktop 加入蜂巢](agent-hive.md#官方-dsh-desktop-加入蜂巢)由用户单独启用。该成员的会话在官方 Desktop 内运行，DSH Go 通过蜂巢收发任务和审批，点击会话会提示到官方 Desktop 中查看。
+ 

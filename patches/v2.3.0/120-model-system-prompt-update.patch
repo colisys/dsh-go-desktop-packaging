@@ -1,0 +1,767 @@
+diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
+index 2e866b5..a603914 100644
+--- a/app/lib/l10n/app_en.arb
++++ b/app/lib/l10n/app_en.arb
+@@ -4048,6 +4048,8 @@
+   "engineModelInputText": "Text",
+   "engineModelInputTextImage": "Text + image",
+   "engineModelThinking": "Thinking",
++  "engineModelSystemPromptUpdate": "Cache-friendly system updates",
++  "engineModelSystemPromptUpdateHint": "Keeps the leading system prompt stable and appends later updates to the conversation history so prefix caches can hit. Enable only when the endpoint accepts mid-conversation system messages.",
+   "engineModelVision": "Vision",
+   "engineModelLevels": "Available levels",
+   "engineModelNeedLevel": "Pick at least one level",
+diff --git a/app/lib/l10n/app_es.arb b/app/lib/l10n/app_es.arb
+index 3940ee4..2d6ca63 100644
+--- a/app/lib/l10n/app_es.arb
++++ b/app/lib/l10n/app_es.arb
+@@ -4048,6 +4048,8 @@
+   "engineModelInputText": "Texto",
+   "engineModelInputTextImage": "Texto e imagen",
+   "engineModelThinking": "Razonamiento",
++  "engineModelSystemPromptUpdate": "Actualizaciones de sistema aptas para caché",
++  "engineModelSystemPromptUpdateHint": "Mantiene estable el prompt de sistema inicial y añade las actualizaciones posteriores al historial para mejorar la caché de prefijos. Actívalo solo si el endpoint admite mensajes system a mitad de conversación.",
+   "engineModelVision": "Visión",
+   "engineModelLevels": "Niveles disponibles",
+   "engineModelNeedLevel": "Selecciona al menos un nivel",
+diff --git a/app/lib/l10n/app_ja.arb b/app/lib/l10n/app_ja.arb
+index 8b53041..4a79c3a 100644
+--- a/app/lib/l10n/app_ja.arb
++++ b/app/lib/l10n/app_ja.arb
+@@ -4048,6 +4048,8 @@
+   "engineModelInputText": "テキスト",
+   "engineModelInputTextImage": "テキストと画像",
+   "engineModelThinking": "思考",
++  "engineModelSystemPromptUpdate": "キャッシュ向けのシステム更新",
++  "engineModelSystemPromptUpdateHint": "先頭の system プロンプトを固定し、以降の更新を会話履歴に追記してプレフィックスキャッシュの命中率を高めます。会話途中の system メッセージに対応したエンドポイントでのみ有効にしてください。",
+   "engineModelVision": "画像認識",
+   "engineModelLevels": "選択可能なレベル",
+   "engineModelNeedLevel": "少なくとも1つのレベルを選択してください",
+diff --git a/app/lib/l10n/app_ko.arb b/app/lib/l10n/app_ko.arb
+index d487671..4ae28ef 100644
+--- a/app/lib/l10n/app_ko.arb
++++ b/app/lib/l10n/app_ko.arb
+@@ -4048,6 +4048,8 @@
+   "engineModelInputText": "텍스트",
+   "engineModelInputTextImage": "텍스트 및 이미지",
+   "engineModelThinking": "추론",
++  "engineModelSystemPromptUpdate": "캐시 친화적 시스템 업데이트",
++  "engineModelSystemPromptUpdateHint": "선두 system 프롬프트를 유지하고 이후 업데이트를 대화 기록에 덧붙여 접두사 캐시 적중을 높입니다. 대화 중간 system 메시지를 지원하는 엔드포인트에서만 켜세요.",
+   "engineModelVision": "이미지 인식",
+   "engineModelLevels": "선택 가능 단계",
+   "engineModelNeedLevel": "최소 한 개 단계를 선택해 주세요",
+diff --git a/app/lib/l10n/app_ru.arb b/app/lib/l10n/app_ru.arb
+index 7b73f8a..cf304a1 100644
+--- a/app/lib/l10n/app_ru.arb
++++ b/app/lib/l10n/app_ru.arb
+@@ -4048,6 +4048,8 @@
+   "engineModelInputText": "Текст",
+   "engineModelInputTextImage": "Текст и изображения",
+   "engineModelThinking": "Рассуждения",
++  "engineModelSystemPromptUpdate": "Кэш-совместимые обновления системного промпта",
++  "engineModelSystemPromptUpdateHint": "Сохраняет начальный system-запрос стабильным и дописывает последующие обновления в историю диалога, чтобы работал кэш префикса. Включайте только если эндпоинт принимает system-сообщения в середине диалога.",
+   "engineModelVision": "Зрение",
+   "engineModelLevels": "Доступные уровни",
+   "engineModelNeedLevel": "Выберите хотя бы один уровень",
+diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
+index adc10ae..d9f3a5f 100644
+--- a/app/lib/l10n/app_zh.arb
++++ b/app/lib/l10n/app_zh.arb
+@@ -7995,6 +7995,8 @@
+   "engineModelInputText": "文本",
+   "engineModelInputTextImage": "文本和图片",
+   "engineModelThinking": "思考",
++  "engineModelSystemPromptUpdate": "增量系统提示（缓存友好）",
++  "engineModelSystemPromptUpdateHint": "将后续 system 变更写入对话历史，保持顶层 system 稳定以提升前缀缓存命中；仅当端点支持对话中途追加 system 消息时开启。",
+   "engineModelVision": "识图",
+   "engineModelLevels": "可选档位",
+   "engineModelNeedLevel": "至少选一个档位",
+diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
+index aae21a1..fbf2945 100644
+--- a/app/lib/l10n/gen/app_localizations.dart
++++ b/app/lib/l10n/gen/app_localizations.dart
+@@ -24413,6 +24413,18 @@ abstract class L10n {
+   /// **'思考'**
+   String get engineModelThinking;
+ 
++  /// No description provided for @engineModelSystemPromptUpdate.
++  ///
++  /// In zh, this message translates to:
++  /// **'增量系统提示（缓存友好）'**
++  String get engineModelSystemPromptUpdate;
++
++  /// No description provided for @engineModelSystemPromptUpdateHint.
++  ///
++  /// In zh, this message translates to:
++  /// **'将后续 system 变更写入对话历史，保持顶层 system 稳定以提升前缀缓存命中；仅当端点支持对话中途追加 system 消息时开启。'**
++  String get engineModelSystemPromptUpdateHint;
++
+   /// No description provided for @engineModelVision.
+   ///
+   /// In zh, this message translates to:
+diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
+index 7b49926..f93ee13 100644
+--- a/app/lib/l10n/gen/app_localizations_en.dart
++++ b/app/lib/l10n/gen/app_localizations_en.dart
+@@ -13850,6 +13850,13 @@ class L10nEn extends L10n {
+   @override
+   String get engineModelThinking => 'Thinking';
+ 
++  @override
++  String get engineModelSystemPromptUpdate => 'Cache-friendly system updates';
++
++  @override
++  String get engineModelSystemPromptUpdateHint =>
++      'Keeps the leading system prompt stable and appends later updates to the conversation history so prefix caches can hit. Enable only when the endpoint accepts mid-conversation system messages.';
++
+   @override
+   String get engineModelVision => 'Vision';
+ 
+diff --git a/app/lib/l10n/gen/app_localizations_es.dart b/app/lib/l10n/gen/app_localizations_es.dart
+index 07de864..28ffca1 100644
+--- a/app/lib/l10n/gen/app_localizations_es.dart
++++ b/app/lib/l10n/gen/app_localizations_es.dart
+@@ -14008,6 +14008,13 @@ class L10nEs extends L10n {
+   @override
+   String get engineModelThinking => 'Razonamiento';
+ 
++  @override
++  String get engineModelSystemPromptUpdate => 'Actualizaciones de sistema aptas para caché';
++
++  @override
++  String get engineModelSystemPromptUpdateHint =>
++      'Mantiene estable el prompt de sistema inicial y añade las actualizaciones posteriores al historial para mejorar la caché de prefijos. Actívalo solo si el endpoint admite mensajes system a mitad de conversación.';
++
+   @override
+   String get engineModelVision => 'Visión';
+ 
+diff --git a/app/lib/l10n/gen/app_localizations_ja.dart b/app/lib/l10n/gen/app_localizations_ja.dart
+index a6d8cd6..f7f4483 100644
+--- a/app/lib/l10n/gen/app_localizations_ja.dart
++++ b/app/lib/l10n/gen/app_localizations_ja.dart
+@@ -13258,6 +13258,13 @@ class L10nJa extends L10n {
+   @override
+   String get engineModelThinking => '思考';
+ 
++  @override
++  String get engineModelSystemPromptUpdate => 'キャッシュ向けのシステム更新';
++
++  @override
++  String get engineModelSystemPromptUpdateHint =>
++      '先頭の system プロンプトを固定し、以降の更新を会話履歴に追記してプレフィックスキャッシュの命中率を高めます。会話途中の system メッセージに対応したエンドポイントでのみ有効にしてください。';
++
+   @override
+   String get engineModelVision => '画像認識';
+ 
+diff --git a/app/lib/l10n/gen/app_localizations_ko.dart b/app/lib/l10n/gen/app_localizations_ko.dart
+index 36fbea6..1f11c0c 100644
+--- a/app/lib/l10n/gen/app_localizations_ko.dart
++++ b/app/lib/l10n/gen/app_localizations_ko.dart
+@@ -13285,6 +13285,13 @@ class L10nKo extends L10n {
+   @override
+   String get engineModelThinking => '추론';
+ 
++  @override
++  String get engineModelSystemPromptUpdate => '캐시 친화적 시스템 업데이트';
++
++  @override
++  String get engineModelSystemPromptUpdateHint =>
++      '선두 system 프롬프트를 유지하고 이후 업데이트를 대화 기록에 덧붙여 접두사 캐시 적중을 높입니다. 대화 중간 system 메시지를 지원하는 엔드포인트에서만 켜세요.';
++
+   @override
+   String get engineModelVision => '이미지 인식';
+ 
+diff --git a/app/lib/l10n/gen/app_localizations_ru.dart b/app/lib/l10n/gen/app_localizations_ru.dart
+index 6b977a8..c34d068 100644
+--- a/app/lib/l10n/gen/app_localizations_ru.dart
++++ b/app/lib/l10n/gen/app_localizations_ru.dart
+@@ -14422,6 +14422,13 @@ class L10nRu extends L10n {
+   @override
+   String get engineModelThinking => 'Рассуждения';
+ 
++  @override
++  String get engineModelSystemPromptUpdate => 'Кэш-совместимые обновления системного промпта';
++
++  @override
++  String get engineModelSystemPromptUpdateHint =>
++      'Сохраняет начальный system-запрос стабильным и дописывает последующие обновления в историю диалога, чтобы работал кэш префикса. Включайте только если эндпоинт принимает system-сообщения в середине диалога.';
++
+   @override
+   String get engineModelVision => 'Зрение';
+ 
+diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
+index 2cb2eb1..95d5efc 100644
+--- a/app/lib/l10n/gen/app_localizations_zh.dart
++++ b/app/lib/l10n/gen/app_localizations_zh.dart
+@@ -13230,6 +13230,13 @@ class L10nZh extends L10n {
+   @override
+   String get engineModelThinking => '思考';
+ 
++  @override
++  String get engineModelSystemPromptUpdate => '增量系统提示（缓存友好）';
++
++  @override
++  String get engineModelSystemPromptUpdateHint =>
++      '将后续 system 变更写入对话历史，保持顶层 system 稳定以提升前缀缓存命中；仅当端点支持对话中途追加 system 消息时开启。';
++
+   @override
+   String get engineModelVision => '识图';
+ 
+diff --git a/app/lib/l10n/parts/engine_en.arb b/app/lib/l10n/parts/engine_en.arb
+index ffd6ad3..8a89e3a 100644
+--- a/app/lib/l10n/parts/engine_en.arb
++++ b/app/lib/l10n/parts/engine_en.arb
+@@ -370,6 +370,8 @@
+   "engineModelInputText": "Text",
+   "engineModelInputTextImage": "Text + image",
+   "engineModelThinking": "Thinking",
++  "engineModelSystemPromptUpdate": "Cache-friendly system updates",
++  "engineModelSystemPromptUpdateHint": "Keeps the leading system prompt stable and appends later updates to the conversation history so prefix caches can hit. Enable only when the endpoint accepts mid-conversation system messages.",
+   "engineModelVision": "Vision",
+   "engineModelLevels": "Available levels",
+   "engineModelNeedLevel": "Pick at least one level",
+diff --git a/app/lib/l10n/parts/engine_es.arb b/app/lib/l10n/parts/engine_es.arb
+index 7feadec..44e6c5d 100644
+--- a/app/lib/l10n/parts/engine_es.arb
++++ b/app/lib/l10n/parts/engine_es.arb
+@@ -363,6 +363,8 @@
+   "engineModelInputText": "Texto",
+   "engineModelInputTextImage": "Texto e imagen",
+   "engineModelThinking": "Razonamiento",
++  "engineModelSystemPromptUpdate": "Actualizaciones de sistema aptas para caché",
++  "engineModelSystemPromptUpdateHint": "Mantiene estable el prompt de sistema inicial y añade las actualizaciones posteriores al historial para mejorar la caché de prefijos. Actívalo solo si el endpoint admite mensajes system a mitad de conversación.",
+   "engineModelVision": "Visión",
+   "engineModelLevels": "Niveles disponibles",
+   "engineModelNeedLevel": "Selecciona al menos un nivel",
+diff --git a/app/lib/l10n/parts/engine_ja.arb b/app/lib/l10n/parts/engine_ja.arb
+index d0b091b..e36234d 100644
+--- a/app/lib/l10n/parts/engine_ja.arb
++++ b/app/lib/l10n/parts/engine_ja.arb
+@@ -363,6 +363,8 @@
+   "engineModelInputText": "テキスト",
+   "engineModelInputTextImage": "テキストと画像",
+   "engineModelThinking": "思考",
++  "engineModelSystemPromptUpdate": "キャッシュ向けのシステム更新",
++  "engineModelSystemPromptUpdateHint": "先頭の system プロンプトを固定し、以降の更新を会話履歴に追記してプレフィックスキャッシュの命中率を高めます。会話途中の system メッセージに対応したエンドポイントでのみ有効にしてください。",
+   "engineModelVision": "画像認識",
+   "engineModelLevels": "選択可能なレベル",
+   "engineModelNeedLevel": "少なくとも1つのレベルを選択してください",
+diff --git a/app/lib/l10n/parts/engine_ko.arb b/app/lib/l10n/parts/engine_ko.arb
+index 68e954c..7e2902b 100644
+--- a/app/lib/l10n/parts/engine_ko.arb
++++ b/app/lib/l10n/parts/engine_ko.arb
+@@ -363,6 +363,8 @@
+   "engineModelInputText": "텍스트",
+   "engineModelInputTextImage": "텍스트 및 이미지",
+   "engineModelThinking": "추론",
++  "engineModelSystemPromptUpdate": "캐시 친화적 시스템 업데이트",
++  "engineModelSystemPromptUpdateHint": "선두 system 프롬프트를 유지하고 이후 업데이트를 대화 기록에 덧붙여 접두사 캐시 적중을 높입니다. 대화 중간 system 메시지를 지원하는 엔드포인트에서만 켜세요.",
+   "engineModelVision": "이미지 인식",
+   "engineModelLevels": "선택 가능 단계",
+   "engineModelNeedLevel": "최소 한 개 단계를 선택해 주세요",
+diff --git a/app/lib/l10n/parts/engine_ru.arb b/app/lib/l10n/parts/engine_ru.arb
+index 2643ab5..50cd2d4 100644
+--- a/app/lib/l10n/parts/engine_ru.arb
++++ b/app/lib/l10n/parts/engine_ru.arb
+@@ -363,6 +363,8 @@
+   "engineModelInputText": "Текст",
+   "engineModelInputTextImage": "Текст и изображения",
+   "engineModelThinking": "Рассуждения",
++  "engineModelSystemPromptUpdate": "Кэш-совместимые обновления системного промпта",
++  "engineModelSystemPromptUpdateHint": "Сохраняет начальный system-запрос стабильным и дописывает последующие обновления в историю диалога, чтобы работал кэш префикса. Включайте только если эндпоинт принимает system-сообщения в середине диалога.",
+   "engineModelVision": "Зрение",
+   "engineModelLevels": "Доступные уровни",
+   "engineModelNeedLevel": "Выберите хотя бы один уровень",
+diff --git a/app/lib/l10n/parts/engine_zh.arb b/app/lib/l10n/parts/engine_zh.arb
+index 2c827e2..b68a5cd 100644
+--- a/app/lib/l10n/parts/engine_zh.arb
++++ b/app/lib/l10n/parts/engine_zh.arb
+@@ -708,6 +708,8 @@
+   "engineModelInputText": "文本",
+   "engineModelInputTextImage": "文本和图片",
+   "engineModelThinking": "思考",
++  "engineModelSystemPromptUpdate": "增量系统提示（缓存友好）",
++  "engineModelSystemPromptUpdateHint": "将后续 system 变更写入对话历史，保持顶层 system 稳定以提升前缀缓存命中；仅当端点支持对话中途追加 system 消息时开启。",
+   "engineModelVision": "识图",
+   "engineModelLevels": "可选档位",
+   "engineModelNeedLevel": "至少选一个档位",
+diff --git a/app/lib/ui/providers/provider_model_page.dart b/app/lib/ui/providers/provider_model_page.dart
+index f62d4a4..5b5d6a5 100644
+--- a/app/lib/ui/providers/provider_model_page.dart
++++ b/app/lib/ui/providers/provider_model_page.dart
+@@ -79,6 +79,7 @@ class _ProviderModelPageState extends State<ProviderModelPage> {
+   /// What the entry declared when the page opened, `off` included.
+   late final Set<String> _initialLevels = _model.thinks ? _model.thinkingLevels.toSet() : const {};
+   late bool _thinking = _model.thinks;
++  late bool _systemPromptUpdate = _model.systemPromptUpdate;
+ 
+   /// The levels beyond `off` the model offers. Kept while thinking is off, so
+   /// switching it back on restores them.
+@@ -121,6 +122,9 @@ class _ProviderModelPageState extends State<ProviderModelPage> {
+       extra: _model.extra,
+     );
+     if (!setEquals(_declared, _initialLevels)) spec = spec.withReasoningEfforts(_declared);
++    if (_systemPromptUpdate != _model.systemPromptUpdate) {
++      spec = spec.withSystemPromptUpdate(_systemPromptUpdate);
++    }
+     return spec;
+   }
+ 
+@@ -305,6 +309,29 @@ class _ProviderModelPageState extends State<ProviderModelPage> {
+                         ],
+                       ),
+                     ),
++                    Padding(
++                      padding: const EdgeInsets.only(bottom: 16),
++                      child: Column(
++                        crossAxisAlignment: CrossAxisAlignment.stretch,
++                        children: [
++                          MergeSemantics(
++                            child: FormFieldLabel(
++                              l10n.engineModelSystemPromptUpdate,
++                              trailing: FieldSwitch(
++                                key: const ValueKey('model-system-prompt-update'),
++                                value: _systemPromptUpdate,
++                                onChanged: _saving ? null : (v) => setState(() => _systemPromptUpdate = v),
++                              ),
++                            ),
++                          ),
++                          const SizedBox(height: FormFieldLabel.gap),
++                          Text(
++                            l10n.engineModelSystemPromptUpdateHint,
++                            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
++                          ),
++                        ],
++                      ),
++                    ),
+                   ],
+                 ),
+               ],
+diff --git a/app/test/providers/provider_model_test.dart b/app/test/providers/provider_model_test.dart
+index cfb3931..e413bd7 100644
+--- a/app/test/providers/provider_model_test.dart
++++ b/app/test/providers/provider_model_test.dart
+@@ -130,9 +130,18 @@ String _text(WidgetTester tester, Finder field) => tester.widget<TextField>(fiel
+ 
+ String? _hint(WidgetTester tester, Finder field) => tester.widget<TextField>(field).decoration!.hintText;
+ 
+-bool _switchOn(WidgetTester tester) => tester.widget<Switch>(find.byType(Switch)).value;
++bool _switchOn(WidgetTester tester) => tester.widget<Switch>(find.byType(Switch).first).value;
+ 
+-Future<void> _toggleThinking(WidgetTester tester) => _tap(tester, find.byType(Switch));
++Future<void> _toggleThinking(WidgetTester tester) => _tap(tester, find.byType(Switch).first);
++
++Finder _systemPromptSwitch() => find.descendant(
++  of: find.byKey(const ValueKey('model-system-prompt-update')),
++  matching: find.byType(Switch),
++);
++
++bool _systemPromptUpdateOn(WidgetTester tester) => tester.widget<Switch>(_systemPromptSwitch()).value;
++
++Future<void> _toggleSystemPromptUpdate(WidgetTester tester) => _tap(tester, _systemPromptSwitch());
+ 
+ bool _imagesChosen(WidgetTester tester) =>
+     tester.widget<SegmentedPill<bool>>(find.byType(SegmentedPill<bool>)).selected;
+@@ -244,6 +253,32 @@ void main() {
+       });
+     });
+ 
++    testWidgets('system prompt update is written at the top level and preserves other extra fields', (tester) async {
++      final opener = await _open(tester, _qwen);
++      expect(_systemPromptUpdateOn(tester), isFalse);
++      await _toggleSystemPromptUpdate(tester);
++      expect(_systemPromptUpdateOn(tester), isTrue);
++      await _tap(tester, find.text('完成'));
++      expect(opener.result!.toJson(), {..._qwen.toJson(), 'systemPromptUpdate': 'in-history'});
++      expect(opener.result!.systemPromptUpdate, isTrue);
++    });
++
++    testWidgets('an entry declaring systemPromptUpdate pre-fills the switch and can clear it', (tester) async {
++      const cached = ProviderModelSpec(
++        id: 'deepseek-v4-pro',
++        extra: {
++          'systemPromptUpdate': 'in-history',
++          'compat': {'supportsDeveloperRole': false},
++        },
++      );
++      final opener = await _open(tester, cached);
++      expect(_systemPromptUpdateOn(tester), isTrue);
++      await _toggleSystemPromptUpdate(tester);
++      await _tap(tester, find.text('完成'));
++      expect(opener.result!.toJson(), {'compat': {'supportsDeveloperRole': false}, 'id': 'deepseek-v4-pro'});
++      expect(opener.result!.systemPromptUpdate, isFalse);
++    });
++
+     testWidgets('picking the chosen quick pick again empties the field', (tester) async {
+       final opener = await _open(tester, _qwen);
+       await _tap(tester, _pick('上下文长度', '256K'));
+@@ -334,7 +369,7 @@ void main() {
+       Rect card(Finder inside) => tester.getRect(find.ancestor(of: inside, matching: find.byType(GlassSurface)).first);
+ 
+       // Every label of the page: same style, same distance from its card.
+-      const labels = ['名称', '上下文长度', '最大输出', '输入类型', '思考', '可选档位'];
++      const labels = ['名称', '上下文长度', '最大输出', '输入类型', '思考', '增量系统提示（缓存友好）', '可选档位'];
+       final style = tester.widget<Text>(find.text('名称')).style;
+       for (final label in labels) {
+         final text = find.text(label);
+@@ -371,7 +406,7 @@ void main() {
+       expect(widths, hasLength(1));
+ 
+       // The switch's track ends on the field edge; ticks sit on the labels' edge.
+-      final track = tester.getRect(find.byType(Switch)).right - FieldSwitch.trackInset;
++      final track = tester.getRect(find.byType(Switch).first).right - FieldSwitch.trackInset;
+       expect(track, moreOrLessEquals(tester.getRect(find.byType(SegmentedPill<bool>)).right));
+       final labelLeft = tester.getRect(find.text('可选档位')).left;
+       for (final tick in tester.widgetList<SelectionTick>(find.byType(SelectionTick))) {
+diff --git a/packages/dsh_client/lib/src/providers_api.dart b/packages/dsh_client/lib/src/providers_api.dart
+index d209524..5d5f1aa 100644
+--- a/packages/dsh_client/lib/src/providers_api.dart
++++ b/packages/dsh_client/lib/src/providers_api.dart
+@@ -172,6 +172,27 @@ class ProviderModelSpec {
+   bool acceptsImages({List<String> routeDefault = const ['text']}) =>
+       (input == null || input!.isEmpty ? routeDefault : input!).contains('image');
+ 
++  /// Whether the model declares cache-friendly incremental system-prompt updates.
++  bool get systemPromptUpdate => extra['systemPromptUpdate'] == 'in-history';
++
++  /// This entry with top-level `systemPromptUpdate: 'in-history'` enabled or cleared.
++  ProviderModelSpec withSystemPromptUpdate(bool enabled) {
++    final next = {...extra};
++    if (enabled) {
++      next['systemPromptUpdate'] = 'in-history';
++    } else {
++      next.remove('systemPromptUpdate');
++    }
++    return ProviderModelSpec(
++      id: id,
++      name: name,
++      contextWindow: contextWindow,
++      maxTokens: maxTokens,
++      input: input,
++      extra: next,
++    );
++  }
++
+   /// This entry with [levels] as its `reasoningEfforts`, in escalation order.
+   /// A level kept from before keeps its configured value; a new one sends
+   /// its own name, `off` nothing. Empty or null declares no levels: the
+diff --git a/packages/dsh_client/test/providers_api_test.dart b/packages/dsh_client/test/providers_api_test.dart
+index dbf2daf..c48a29f 100644
+--- a/packages/dsh_client/test/providers_api_test.dart
++++ b/packages/dsh_client/test/providers_api_test.dart
+@@ -117,6 +117,26 @@ void main() {
+     });
+   });
+ 
++  group('model systemPromptUpdate', () {
++    test('round-trips as a top-level model field and can be cleared without touching extra', () {
++      const spec = ProviderModelSpec(
++        id: 'deepseek-v4-pro',
++        extra: {
++          'systemPromptUpdate': 'in-history',
++          'compat': {'supportsDeveloperRole': false},
++        },
++      );
++      expect(spec.systemPromptUpdate, isTrue);
++      final back = jsonRoundTrip(spec);
++      expect(back.systemPromptUpdate, isTrue);
++      expect(back.extra['systemPromptUpdate'], 'in-history');
++      final cleared = spec.withSystemPromptUpdate(false);
++      expect(cleared.systemPromptUpdate, isFalse);
++      expect(cleared.extra.containsKey('systemPromptUpdate'), isFalse);
++      expect(cleared.extra['compat'], {'supportsDeveloperRole': false});
++    });
++  });
++
+   group('read', () {
+     test('providerSettings reads profiles, layers and writability', () async {
+       host.handlers['settings/describe'] = (_) => ok({
+diff --git a/runtime/patches/dsh-llm-pi-ai.diff b/runtime/patches/dsh-llm-pi-ai.diff
+index ac0105b..b9b42ae 100644
+--- a/runtime/patches/dsh-llm-pi-ai.diff
++++ b/runtime/patches/dsh-llm-pi-ai.diff
+@@ -37,7 +37,15 @@
+  import { homedir } from "node:os";
+  import { access } from "node:fs/promises";
+  import { resolve } from "node:path";
+-@@ -779,17 +780,6 @@
++@@ -678,6 +679,7 @@
++ 		}
++ 		configured[field] = value;
++ 	}
+++	if (entry.systemPromptUpdate === "in-history") configured.supportsMidConvoSystemMessages = true;
++ 	if (Object.keys(configured).length === 0) return {};
++ 	return { compat: {
++ 		...base?.api === api ? base.compat : void 0,
++@@ -779,17 +781,6 @@
+  }
+  //#endregion
+  //#region lib/types/models.js
+@@ -55,7 +63,15 @@
+  /**
+  * Create the static, single-protocol provider used by configured custom routes.
+  * @param input - provider identity, models, authentication, and protocol implementation.
+-@@ -1353,13 +1343,24 @@
++@@ -1082,6 +1073,7 @@
++ 	maxTokens: z.number().step(1).min(1),
++ 	input: z.array(z.union(MODALITIES)),
++ 	reasoningEfforts: z.union([z.const(false), reasoningEfforts]),
+++	systemPromptUpdate: z.const("in-history"),
++ 	compat: compatProfile
++ };
++ const modelProfile = z.object({
++@@ -1353,13 +1345,24 @@
+  }
+  /** Keep one developer event in one system update, resolving its projected tool declarations. */
+  function appendDeveloper(message, options, messages) {
+@@ -81,7 +97,7 @@
+  			if (tool === void 0) throw new LlmError(`pi-ai tool update references undeclared tool "${block.toolName}"`, "INVALID_REQUEST");
+  			toolsAdded.push(piTool(tool));
+  			break;
+-@@ -1527,10 +1528,108 @@
++@@ -1527,10 +1530,108 @@
+  * @returns harness counts with pi-ai's exact total; cache fields appear only
+  *   when non-zero (pi-ai reports zeros, not absence).
+  */
+@@ -191,7 +207,7 @@
+  		totalTokens: usage.totalTokens,
+  		...usage.cacheRead > 0 ? { cacheReadTokens: usage.cacheRead } : {},
+  		...usage.cacheWrite > 0 ? { cacheWriteTokens: usage.cacheWrite } : {}
+-@@ -1684,12 +1783,14 @@
++@@ -1684,12 +1785,14 @@
+  		};
+  		case "error": {
+  			const text = message.errorMessage ?? "pi-ai stream error";
+@@ -207,7 +223,7 @@
+  				}
+  			};
+  		}
+-@@ -1712,7 +1813,7 @@
++@@ -1712,7 +1815,7 @@
+  *   `INVALID_TOOL_ARGUMENTS` when completed tool arguments are invalid. Length-limited
+  *   output retains its terminal reason so the assembler can discard incomplete calls.
+  */
+@@ -216,7 +232,7 @@
+  	const toolIds = /* @__PURE__ */ new Map();
+  	let argumentsError;
+  	for await (const event of events) switch (event.type) {
+-@@ -1801,7 +1902,7 @@
++@@ -1801,7 +1904,7 @@
+  				index: event.contentIndex,
+  				block: {
+  					type: "tool-call",
+@@ -225,7 +241,7 @@
+  					name: event.toolCall.name,
+  					arguments: JSON.stringify(event.toolCall.arguments)
+  				}
+-@@ -1810,7 +1911,7 @@
++@@ -1810,7 +1913,7 @@
+  		case "done":
+  			yield {
+  				type: "usage",
+@@ -234,7 +250,7 @@
+  			};
+  			if (argumentsError !== void 0 && event.message.stopReason !== "length") throw new LlmError(argumentsError, "INVALID_TOOL_ARGUMENTS");
+  			yield {
+-@@ -1822,7 +1923,7 @@
++@@ -1822,7 +1925,7 @@
+  		case "error":
+  			yield {
+  				type: "usage",
+@@ -243,7 +259,7 @@
+  			};
+  			yield {
+  				type: "finish",
+-@@ -2097,8 +2198,17 @@
++@@ -2097,8 +2200,17 @@
+  */
+  function reasoningInfo(model, defaultLevel) {
+  	if (!model.reasoning) return {};
+@@ -262,7 +278,7 @@
+  			id: brandString(level),
+  			name: `${level.charAt(0).toUpperCase()}${level.slice(1)}`
+  		})),
+-@@ -2311,7 +2421,7 @@
++@@ -2311,7 +2423,7 @@
+  					imageOffloadCountQuantum: profile.imageOffloadCountQuantum,
+  					requestImagePolicy: resolveImageRequestBudget(model, profile)
+  				}, onReplayDegrade, updates.systemPromptUpdate === "in-history", prefixDigests);
+@@ -271,7 +287,7 @@
+  				const { context, digest } = bindThinkingToPrefix(converted, model.api, prefixDigests, manualThinking, (count) => {
+  					this.config.onThinkingOmitted?.({
+  						provider: options.provider,
+-@@ -2319,9 +2429,16 @@
++@@ -2319,9 +2431,16 @@
+  						count
+  					});
+  				});
+@@ -288,7 +304,7 @@
+  					onResponse: (response) => {
+  						lastResponse = response;
+  					},
+-@@ -2330,7 +2447,7 @@
++@@ -2330,7 +2449,7 @@
+  					...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },
+  					signal: watchdog.signal,
+  					headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders)
+@@ -297,7 +313,7 @@
+  				let exhausted = false;
+  				try {
+  					while (true) {
+-@@ -2497,9 +2614,10 @@
++@@ -2497,9 +2616,10 @@
+  			}
+  			return mine;
+  		},
+@@ -309,7 +325,7 @@
+  				const next = await mutate(toPiCredential(current));
+  				return next === void 0 ? void 0 : toRecord(next);
+  			}));
+-@@ -2782,7 +2900,8 @@
++@@ -2782,7 +2902,8 @@
+  	const apiKey = supplied === void 0 ? void 0 : usableProbeKey(supplied);
+  	let response;
+  	try {
+@@ -319,7 +335,7 @@
+  		headers.set("accept", "application/json");
+  		if (api === "anthropic-messages") {
+  			headers.set("anthropic-version", ANTHROPIC_VERSION);
+-@@ -2800,7 +2919,10 @@
++@@ -2800,7 +2921,10 @@
+  		if (request.signal?.aborted) throw new LlmError("model discovery aborted by caller", "ABORTED", { cause: error });
+  		throw new LlmError(`could not reach ${url}`, "DISCOVERY_FAILED", { cause: error });
+  	}
+@@ -459,3 +475,38 @@
+              name: event.toolCall.name,
+              // pi-ai hands back the PARSED arguments; the harness vocabulary
+              // keeps the raw string.
++--- a/node_modules/@deepseek-ai/dsh-llm-pi-ai/src/config.ts
+++++ b/node_modules/@deepseek-ai/dsh-llm-pi-ai/src/config.ts
++@@ -367,6 +367,7 @@
++   // `{}`, and absent must stay distinguishable — it means "inherit the
++   // installed catalog's capability", while `false` disables reasoning.
++   reasoningEfforts: z.union([z.const(false), reasoningEfforts]),
+++  systemPromptUpdate: z.const('in-history'),
++   compat: compatProfile,
++ }
++ 
++--- a/node_modules/@deepseek-ai/dsh-llm-pi-ai/src/catalog.ts
+++++ b/node_modules/@deepseek-ai/dsh-llm-pi-ai/src/catalog.ts
++@@ -752,6 +752,14 @@
++    * declares the offered levels and their wire spellings.
++    */
++   reasoningEfforts?: false | PiAiReasoningEfforts
+++  /**
+++   * Declare cache-friendly incremental system-prompt updates (`in-history`):
+++   * keep the leading system prompt stable and send later updates inside the
+++   * conversation history so prefix KV caches can hit. Opt-in for protocols
+++   * whose compat gate does not offer the underlying switch; enable only for
+++   * endpoints that accept system messages mid-conversation.
+++   */
+++  systemPromptUpdate?: 'in-history'
++   /** pi-ai wire-compatibility switches for this model, winning over the route's per field; one its protocol does not declare is refused. */
++   compat?: PiAiCompatProfile
++ }
++@@ -933,6 +941,7 @@
++     }
++     configured[field] = value
++   }
+++  if (entry.systemPromptUpdate === 'in-history') configured.supportsMidConvoSystemMessages = true
++   if (Object.keys(configured).length === 0) return {}
++   // The installed entry's compat matches the entry's OWN api — a route-level
++   // `api` repoint (an anthropic catalog served through an OpenAI-compatible
+diff --git a/runtime/patches/pins.json b/runtime/patches/pins.json
+index 8844ab9..8181b16 100644
+--- a/runtime/patches/pins.json
++++ b/runtime/patches/pins.json
+@@ -83,8 +83,8 @@
+     "companion/dsh-llm-pi-ai.diff": {
+       "0.3.0-rc.2": {
+         "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
+-          "after": "b5e03d5094a0a6791cfbf934fb142d1689023b6defd7e9575f5966efc0dd4768",
+-          "before": "7cebb293090f4828c0bd573d82792be55629b437da1565349a780dfdf13bde6d"
++          "after": "ae4e8be027a1b983ba8eacea1441c2fcd8ada299754870984b897ec07135db7f",
++          "before": "949bfe6f19786d303444a6fdf83a82e27dddd632ee7a1610597f558aa10e2daf"
+         }
+       }
+     },
+@@ -707,7 +707,7 @@
+     "dsh-llm-pi-ai.diff": {
+       "0.3.0-rc.2": {
+         "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
+-          "after": "7cebb293090f4828c0bd573d82792be55629b437da1565349a780dfdf13bde6d",
++          "after": "949bfe6f19786d303444a6fdf83a82e27dddd632ee7a1610597f558aa10e2daf",
+           "before": "ed9e91ce1ee502cf9838a6ccd9dc718fe9ec46b49d99eeb3134135e14b19e83d"
+         },
+         "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/types/adapter.d.ts.map": {
+@@ -738,6 +738,14 @@
+           "after": "de328ed5316c44c8f29671a71290a3fe9011dc2f780d301bfe6a04bb31135dbd",
+           "before": "8ab72c12ffb433d623c5db57707740ebba2ae4b42869763cdad464e661313273"
+         },
++        "node_modules/@deepseek-ai/dsh-llm-pi-ai/src/catalog.ts": {
++          "after": "6a53ebbeabaac14375db0951f5740c467173c4d1775f4f7c08ba1ce117778c1b",
++          "before": "1727ac6116e09b0082aae0ac3681d66c8fdb3385b9c7eaa5ccac614a3a3bc7e2"
++        },
++        "node_modules/@deepseek-ai/dsh-llm-pi-ai/src/config.ts": {
++          "after": "96cc7bc00b089f3ee6783868826eedd085c55bc78d5ea1ef1bcd39ec20fef092",
++          "before": "ab359fbc0f6c2d0c3121af66d197433250b6caffedff947577bc7a9d7bf3b964"
++        },
+         "node_modules/@deepseek-ai/dsh-llm-pi-ai/src/discovery.ts": {
+           "after": "806b7139a98cac249d447265ac8875b4545a222c1b08a6fbab11a91b5d8db892",
+           "before": "fa642251cdff56349902b47ed5eebb88090019e29fa9dcb8ffc4a7bb125bd019"
+@@ -1395,8 +1403,8 @@
+     "ohos/dsh-llm-pi-ai.diff": {
+       "0.3.0-rc.2": {
+         "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js": {
+-          "after": "b7d71663915660cbe97edce7bfae31e6a0bcc4f297c607898edd55090edcc191",
+-          "before": "b5e03d5094a0a6791cfbf934fb142d1689023b6defd7e9575f5966efc0dd4768"
++          "after": "99e947f9947fd949bed5e0608e2cee6aa3566f1f0aa266808d6c8dc7e88bcc92",
++          "before": "ae4e8be027a1b983ba8eacea1441c2fcd8ada299754870984b897ec07135db7f"
+         }
+       }
+     },
+diff --git a/runtime/tests/piai-model-system-prompt-update.test.mjs b/runtime/tests/piai-model-system-prompt-update.test.mjs
+new file mode 100644
+index 0000000..e42d8b9
+--- /dev/null
++++ b/runtime/tests/piai-model-system-prompt-update.test.mjs
+@@ -0,0 +1,39 @@
++// Model configuration can opt a third-party route into in-history system prompt
++// updates without exposing protocol compat switches. A configured model must
++// prepare with `systemPromptUpdate: 'in-history'` so later system deltas stay
++// in history and prefix KV caches can hit.
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { loadLlmPackage, mountPiAi } from '../tools/llm-protocol-fixture.mjs';
++
++const prefix = process.env.DSH_TEST_PREFIX ?? process.env.DSH_PREFIX;
++const options = { skip: !prefix && 'prepared DSH prefix required' };
++
++test('top-level systemPromptUpdate opts a declared model into in-history updates', options, async t => {
++  const { Context } = await loadLlmPackage('@deepseek-ai/cordis');
++  const ctx = new Context();
++  t.after(() => ctx.fiber.dispose());
++  const key = 'DSH_SYSTEM_PROMPT_UPDATE_KEY';
++  const old = process.env[key];
++  process.env[key] = 'synthetic-key';
++  t.after(() => {
++    if (old === undefined) delete process.env[key];
++    else process.env[key] = old;
++  });
++  await mountPiAi(ctx, {
++    'system-prompt-update-fixture': {
++      api: 'openai-completions',
++      baseURL: 'http://unused.invalid/v1',
++      apiKeyEnv: key,
++      models: [
++        { id: 'cached-model', systemPromptUpdate: 'in-history' },
++        { id: 'legacy-model' },
++      ],
++    },
++  });
++  const signal = new AbortController().signal;
++  const cached = await ctx.llm.prepareCall({ provider: 'system-prompt-update-fixture', model: 'cached-model' }, signal);
++  assert.equal(cached.systemPromptUpdate, 'in-history');
++  const legacy = await ctx.llm.prepareCall({ provider: 'system-prompt-update-fixture', model: 'legacy-model' }, signal);
++  assert.equal(legacy.systemPromptUpdate, undefined);
++});
