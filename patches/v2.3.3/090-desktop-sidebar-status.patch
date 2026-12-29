@@ -1,0 +1,65 @@
+diff --git a/app/lib/desktop/ui/desktop_sidebar.dart b/app/lib/desktop/ui/desktop_sidebar.dart
+index a9b29ab9b..9ffc65cfd 100644
+--- a/app/lib/desktop/ui/desktop_sidebar.dart
++++ b/app/lib/desktop/ui/desktop_sidebar.dart
+@@ -730,7 +730,7 @@ class _UpdatePill extends ConsumerWidget {
+   }
+ }
+ 
+-/// This computer: whether its host runs and who is connected; opens 设备.
++/// This computer: whether its host runs; opens 设备.
+ class _Foot extends ConsumerWidget {
+   const _Foot({required this.fold, required this.onDevices, required this.onFeatures, required this.onSettings});
+ 
+@@ -742,18 +742,11 @@ class _Foot extends ConsumerWidget {
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     final l10n = context.l10n, theme = Theme.of(context), colors = DshColors.of(context);
+-    final (phase, hostName, online) = ref.watch(
+-      thisComputerProvider.select(
+-        (c) => (c.phase, c.gateway?.name ?? '', c.gateway?.devices.where((d) => d.online).length ?? 0),
+-      ),
+-    );
++    final (phase, hostName) = ref.watch(thisComputerProvider.select((c) => (c.phase, c.gateway?.name ?? '')));
+     final (tone, line) = switch (phase) {
+       ThisComputerPhase.starting => (StatusTone.busy, l10n.desktopStarting),
+       ThisComputerPhase.failed => (StatusTone.error, l10n.desktopFailed),
+-      ThisComputerPhase.ready => (
+-        online > 0 ? StatusTone.ok : StatusTone.idle,
+-        online > 0 ? l10n.desktopDevicesOnline(online) : l10n.desktopNoDeviceOnline,
+-      ),
++      ThisComputerPhase.ready => (StatusTone.ok, l10n.commonRunning),
+     };
+     final name = hostName.isNotEmpty ? hostName : l10n.desktopThisComputer;
+     final dotLeft = DesktopSidebar.iconCentre - DesktopSidebar.edge - 4;
+@@ -771,6 +764,7 @@ class _Foot extends ConsumerWidget {
+         ),
+         Text(
+           line,
++          key: const ValueKey('desktop-sidebar-status'),
+           maxLines: 1,
+           softWrap: false,
+           overflow: TextOverflow.ellipsis,
+diff --git a/app/test/desktop/desktop_frame_test.dart b/app/test/desktop/desktop_frame_test.dart
+index 137b7f3de..a706a035c 100644
+--- a/app/test/desktop/desktop_frame_test.dart
++++ b/app/test/desktop/desktop_frame_test.dart
+@@ -91,6 +91,18 @@ void main() {
+     expect(tester.takeException(), isNull);
+   });
+ 
++  testWidgets('the sidebar footer reports this computer running without paired devices', (tester) async {
++    final fake = FakeComputer(
++      ThisComputer(
++        phase: ThisComputerPhase.ready,
++        gateway: sampleGateway(devices: const []),
++      ),
++    );
++    await _pump(tester, fake: fake);
++    expect(tester.widget<Text>(find.byKey(const ValueKey('desktop-sidebar-status'))).data, '运行中');
++    expect(find.descendant(of: find.byType(DesktopSidebar), matching: find.text('没有设备在线')), findsNothing);
++  });
++
+   testWidgets('settings push beside the sidebar; Esc comes back', (tester) async {
+     await _pump(tester);
+     await _command(tester, LogicalKeyboardKey.comma);

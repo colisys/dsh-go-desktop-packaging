@@ -2,9 +2,11 @@
 
 本仓库提供 DSH Go 的 Linux / macOS 桌面适配补丁与本地打包脚本。上游发布新 tag 后，自行拉取对应版本、应用补丁并本地构建。为避免以修改版身份公开分发衍生版本与上游品牌素材条款冲突，本仓库**不包含自动构建 workflow，也不发布二进制包**。
 
+`patches/v2.3.0/` 保留用于构建上游 `v2.3.0`。
+
 ## 文件
 
-- `patches/v2.3.0/`：适用于上游 `v2.3.0`，根目录的编号补丁按升序应用。
+- `patches/v2.3.3/`：适用于上游 `v2.3.3`，根目录的编号补丁按升序应用。
   - `010`–`020`：桌面控制与 agent-host MCP。
   - `030`–`050`：桌面启动、AppImage 启动与 Linux Fcitx5 兼容。
   - `060`–`070`：Wayland portal 桌面控制、辅助进程与打包（可选，两份一起应用）。
@@ -13,7 +15,7 @@
   - `100`：修正 DS Bot 安装/版本卡片在桌面端的提示，未安装与需要更新时不再显示“手机端暂不支持”。
   - `110`：修复桌面本机“打开网页版”：读取本机 DSH 的 `port`/`token`，macOS 用内嵌 WebView，Linux/Windows 无内嵌 WebView 时用系统浏览器打开。
   - `120`：第三方模型配置增加“增量系统提示（缓存友好）”开关（顶层 `systemPromptUpdate: 'in-history'`）；`llm-pi-ai` 接受该字段并映射为 `supportsMidConvoSystemMessages`，不再受 OpenAI-compatible 协议 compat gate 限制，提升前缀 KV 缓存命中。补丁不含 golden PNG 图片；如需运行该页 golden 测试，应用后在 `app/` 执行 `flutter test --update-goldens test/providers/provider_model_test.dart`。
-- `patches/v2.3.0/macos/deps-compat.patch`：可选的 macOS 第三方依赖兼容补丁，应用到 pub-cache，不应用到上游源码。
+- `patches/v2.3.3/macos/deps-compat.patch`：可选的 macOS 第三方依赖兼容补丁，应用到 pub-cache，不应用到上游源码。
 - `LICENSE` / `NOTICE`：AGPL-3.0 许可与上游归属、品牌素材限制说明。
 
 ## 本机构建方法
@@ -27,12 +29,12 @@
    git clone --branch <upstream-tag> https://github.com/ccch1mneyyy/dsh-go.git dsh-go
    ```
 
-   补丁以 `v2.3.0` 为基线；首次可直接使用 `--branch v2.3.0`，上游更新后改用新 tag。
+   补丁以 `v2.3.3` 为基线；首次可直接使用 `--branch v2.3.3`，上游更新后改用新 tag。
 
 2. 在干净的上游检出中按编号应用对应版本的补丁：
 
    ```bash
-   patch_dir="$PWD/dsh-go-desktop-packaging/patches/v2.3.0"
+   patch_dir="$PWD/dsh-go-desktop-packaging/patches/v2.3.3"
    for p in "$patch_dir"/[0-9]*.patch; do
      git -C dsh-go apply --ignore-whitespace "$p" || break
    done
@@ -55,7 +57,7 @@
    - macOS：安装 Xcode 命令行工具，确保 `flutter build macos` 可用。若使用较旧的 Xcode / macOS SDK 构建失败，可在首次 `flutter pub get` 之后应用依赖兼容补丁（按 `pubspec.lock` 当前解析的包版本制作，版本变化时需更新补丁）：
 
      ```bash
-     patch -d "$HOME/.pub-cache/hosted/pub.dev" -p1 < "$PWD/dsh-go-desktop-packaging/patches/v2.3.0/macos/deps-compat.patch"
+     patch -d "$HOME/.pub-cache/hosted/pub.dev" -p1 < "$PWD/dsh-go-desktop-packaging/patches/v2.3.3/macos/deps-compat.patch"
      ```
 
 4. 执行构建（脚本会固定版本下载 Node 22 LTS，并输出到指定目录）：

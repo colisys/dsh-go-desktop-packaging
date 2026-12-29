@@ -1,0 +1,43 @@
+diff --git a/app/linux/runner/my_application.cc b/app/linux/runner/my_application.cc
+index 38012ec93..2c7c3a1be 100644
+--- a/app/linux/runner/my_application.cc
++++ b/app/linux/runner/my_application.cc
+@@ -602,7 +602,38 @@ static void my_application_init(MyApplication* self) {
+   self->startup_channel = nullptr;
+ }
+ 
++static void ensure_fcitx_im_module() {
++  if (g_getenv("GTK_IM_MODULE") != nullptr ||
++      g_strcmp0(g_getenv("XDG_SESSION_TYPE"), "x11") != 0 ||
++      g_strcmp0(g_getenv("XMODIFIERS"), "@im=fcitx") != 0) {
++    return;
++  }
++
++  g_autoptr(GError) error = nullptr;
++  g_autoptr(GDBusConnection) bus =
++      g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &error);
++  if (bus == nullptr) {
++    return;
++  }
++
++  g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
++      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
++      "org.freedesktop.DBus", "NameHasOwner",
++      g_variant_new("(s)", "org.fcitx.Fcitx5"), G_VARIANT_TYPE("(b)"),
++      G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &error);
++  if (reply == nullptr) {
++    return;
++  }
++
++  gboolean has_owner = FALSE;
++  g_variant_get(reply, "(b)", &has_owner);
++  if (has_owner) {
++    g_setenv("GTK_IM_MODULE", "fcitx", TRUE);
++  }
++}
++
+ MyApplication* my_application_new() {
++  ensure_fcitx_im_module();
+   // Set the program name to the application ID, which helps various systems
+   // like GTK and desktop environments map this running application to its
+   // corresponding .desktop file (StartupWMClass=io.github.ccch1mneyyy.dsh_go).

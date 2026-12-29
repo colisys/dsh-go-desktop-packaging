@@ -1,0 +1,322 @@
+diff --git a/app/lib/desktop/local_computer.dart b/app/lib/desktop/local_computer.dart
+index 26b0954c1..b781a0e5d 100644
+--- a/app/lib/desktop/local_computer.dart
++++ b/app/lib/desktop/local_computer.dart
+@@ -43,6 +43,7 @@ class LocalHostPlace {
+     required this.home,
+     this.bundledNode,
+     this.bundledNodePending,
++    this.bundledBridge,
+     this.dataRoot,
+     this.environment = const {},
+   });
+@@ -57,6 +58,9 @@ class LocalHostPlace {
+   /// there yet; host work waits for it after the first frame.
+   final String? bundledNodePending;
+ 
++  /// The dsh-go bridge plugin shipped with the app, when it is there.
++  final String? bundledBridge;
++
+   /// Overrides `<home>/.dsh-go/agents`, as `--data` does.
+   final Directory? dataRoot;
+ 
+@@ -90,6 +94,27 @@ class LocalHostPlace {
+     return exists(nodePath) ? nodePath : null;
+   }
+ 
++  /// Resolves the bundled dsh-go bridge plugin that the local DSH process loads.
++  @visibleForTesting
++  static String? resolveBundledBridge({
++    required String executablePath,
++    Map<String, String>? environment,
++    bool? isMacOS,
++    bool Function(String path)? directoryExists,
++  }) {
++    final env = environment ?? Platform.environment;
++    final exists = directoryExists ?? (path) => Directory(path).existsSync();
++    final override = env['DSH_GO_BRIDGE_DIR']?.trim();
++    if (override != null && override.isNotEmpty && exists(override)) {
++      return override;
++    }
++    final exe = File(executablePath).parent;
++    final bridgePath = (isMacOS ?? Platform.isMacOS)
++        ? '${exe.parent.path}/Resources/bridge/dsh-go-bridge'
++        : '${exe.path}/data/bridge/dsh-go-bridge';
++    return exists(bridgePath) ? bridgePath : null;
++  }
++
+   static LocalHostPlace ofThisComputer() {
+     final env = Platform.environment;
+     final home = Directory((Platform.isWindows ? env['USERPROFILE'] : null) ?? env['HOME'] ?? '.');
+@@ -102,6 +127,7 @@ class LocalHostPlace {
+       home: home,
+       bundledNode: resolveBundledNode(executablePath: Platform.resolvedExecutable, environment: env),
+       bundledNodePending: pending,
++      bundledBridge: resolveBundledBridge(executablePath: Platform.resolvedExecutable, environment: env),
+     );
+   }
+ }
+@@ -303,7 +329,12 @@ class LocalHost {
+       node,
+       args,
+       workingDirectory: place.root.path,
+-      environment: {...place.environment, 'HOME': place.home.path, 'USERPROFILE': place.home.path},
++      environment: {
++        ...place.environment,
++        'HOME': place.home.path,
++        'USERPROFILE': place.home.path,
++        if (place.bundledBridge != null) 'DSH_GO_BRIDGE_DIR': place.bundledBridge!,
++      },
+       stdoutEncoding: utf8,
+       stderrEncoding: utf8,
+     ).timeout(timeout);
+diff --git a/app/test/desktop/linux_desktop_test.dart b/app/test/desktop/linux_desktop_test.dart
+index 35b52cdd6..ede9d7ab0 100644
+--- a/app/test/desktop/linux_desktop_test.dart
++++ b/app/test/desktop/linux_desktop_test.dart
+@@ -298,6 +298,38 @@ void main() {
+       );
+     });
+ 
++    test('LocalHostPlace.resolveBundledBridge prefers existing DSH_GO_BRIDGE_DIR and falls back to bundle bridge', () {
++      const staged = '/opt/dsh-go/bridge/dsh-go-bridge';
++      const inMount = '/tmp/.mount_dsh_goXYZ/usr/bin/data/bridge/dsh-go-bridge';
++      expect(
++        LocalHostPlace.resolveBundledBridge(
++          executablePath: '/tmp/.mount_dsh_goXYZ/usr/bin/dsh_go',
++          environment: const {'DSH_GO_BRIDGE_DIR': staged},
++          isMacOS: false,
++          directoryExists: (p) => p == staged || p == inMount,
++        ),
++        staged,
++      );
++      expect(
++        LocalHostPlace.resolveBundledBridge(
++          executablePath: '/tmp/.mount_dsh_goXYZ/usr/bin/dsh_go',
++          environment: const {'DSH_GO_BRIDGE_DIR': '/missing/bridge'},
++          isMacOS: false,
++          directoryExists: (p) => p == inMount,
++        ),
++        inMount,
++      );
++      expect(
++        LocalHostPlace.resolveBundledBridge(
++          executablePath: '/opt/dsh-go/dsh_go',
++          environment: const {},
++          isMacOS: false,
++          directoryExists: (_) => false,
++        ),
++        isNull,
++      );
++    });
++
+     test('setAutoStart reports failure without mutating state when path is missing or I/O fails', () async {
+       // Neither XDG_CONFIG_HOME nor HOME is available.
+       DesktopWindow.instance.debugEnvironment = const {};
+diff --git a/app/test/desktop/macos_desktop_test.dart b/app/test/desktop/macos_desktop_test.dart
+index 28820f1bf..6ab1e48d5 100644
+--- a/app/test/desktop/macos_desktop_test.dart
++++ b/app/test/desktop/macos_desktop_test.dart
+@@ -288,6 +288,17 @@ void main() {
+     expect(node(there: false), isNull);
+   });
+ 
++  test('the bridge of a Mac app is among its resources', () {
++    String? bridge({bool there = true}) => LocalHostPlace.resolveBundledBridge(
++      executablePath: '/Applications/DSH Go.app/Contents/MacOS/DSH Go',
++      environment: const {},
++      isMacOS: true,
++      directoryExists: (_) => there,
++    );
++    expect(bridge()!.replaceAll(r'\', '/'), '/Applications/DSH Go.app/Contents/Resources/bridge/dsh-go-bridge');
++    expect(bridge(there: false), isNull);
++  });
++
+   test('what macOS would run is shown in Finder', () async {
+     List<String> open(String path, {bool isExecutable = false}) =>
+         desktopOpenCommand(path, operatingSystem: 'macos', isExecutable: isExecutable).arguments;
+diff --git a/docs/design/desktop.md b/docs/design/desktop.md
+index e4467066a..0a7d4e0bd 100644
+--- a/docs/design/desktop.md
++++ b/docs/design/desktop.md
+@@ -21,7 +21,7 @@
+ 
+ 到达之后走的是同一套 HTTP 和 WebSocket 接口，所以对话、Agent、蜂巢不区分它们。
+ 
+-DSH 是可选的：`GET /dsh-go/v1/dsh` 说它在不在；`POST {"action":"start"}` 找到并启动（`dsh web --host 127.0.0.1 --port 0 --no-open --patch <数据目录>/dsh/hive.yml`，复用已连接[蜂巢插件](agent-hive.md#webdsh-加入蜂巢)的用户实例），回 `{v:1, installed, version, running, port, token}`；`{"action":"install"}` 装上。没有 DSH 的电脑照样能用其他 Agent。托管 Web 启动不改用户的 DSH 设置和密钥。
++DSH 是可选的：`GET /dsh-go/v1/dsh` 说它在不在；`POST {"action":"start"}` 找到并启动（`dsh web --host 127.0.0.1 --port 0 --no-open --patch <数据目录>/dsh/hive.yml`，复用已连接[蜂巢插件](agent-hive.md#webdsh-加入蜂巢)的用户实例），回 `{v:1, installed, version, running, port, token}`；`{"action":"install"}` 装上。没有 DSH 的电脑照样能用其他 Agent。托管 Web 启动不改用户的 DSH 设置和密钥。桌面安装包随包携带 `runtime/bridge/dsh-go-bridge`（Linux/Windows 在 `data/bridge/`，macOS 在 `Contents/Resources/bridge/`），主机启动时经 `DSH_GO_BRIDGE_DIR` 把它按绝对路径写进 DSH overlay（DSH profile 已安装桥接时跳过），让 `dsh-go-browse-use` 等插件的原生界面在桌面本机可用。
+ 
+ [官方 DSH Desktop 加入蜂巢](agent-hive.md#官方-dsh-desktop-加入蜂巢)由用户单独启用。该成员的会话在官方 Desktop 内运行，DSH Go 通过蜂巢收发任务和审批，点击会话会提示到官方 Desktop 中查看。
+ 
+diff --git a/runtime/agent-host/lib/web-hive.js b/runtime/agent-host/lib/web-hive.js
+index 3bb3286c1..f42a8de63 100644
+--- a/runtime/agent-host/lib/web-hive.js
++++ b/runtime/agent-host/lib/web-hive.js
+@@ -1,9 +1,10 @@
+ // Web and Desktop can share a DSH_HOME and session IDs. Route each handle only to its own process.
+ import { randomBytes } from 'node:crypto';
+ import { once } from 'node:events';
+-import { existsSync } from 'node:fs';
++import { existsSync, readFileSync } from 'node:fs';
+ import { mkdir, rm, writeFile } from 'node:fs/promises';
+ import { createServer } from 'node:http';
++import { homedir } from 'node:os';
+ import { join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ import { desktopMcpServers } from './agents/desktop-mcp.js';
+@@ -13,6 +14,23 @@ import { createLink } from './web-hive-link.js';
+ const events = new Set(['started', 'took', 'said', 'doing', 'planned', 'ended', 'rested']);
+ const secret = () => randomBytes(32).toString('base64url');
+ 
++/** The desktop app carries dsh-go-bridge; load it unless the DSH profile already installs it. */
++function desktopBridgePlugin() {
++  const dir = process.env.DSH_GO_BRIDGE_DIR?.trim();
++  if (!dir) return undefined;
++  const entry = join(dir, 'lib', 'index.js');
++  if (!existsSync(entry)) return undefined;
++  try {
++    const home = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh');
++    const profile = JSON.parse(readFileSync(join(home, 'profiles', 'web', 'package.json'), 'utf8'));
++    const bundles = profile?.dsh?.profile?.bundles;
++    if (Array.isArray(bundles) && bundles.includes('dsh-go-bridge')) return undefined;
++  } catch {
++    // No profile yet or unreadable: the bundled bridge is still safe to inject.
++  }
++  return entry.replaceAll('\\', '/');
++}
++
+ export function createWebHive(dataRoot) {
+   const dir = join(dataRoot, 'dsh');
+   const discovery = join(dir, 'hive.json');
+@@ -120,9 +138,11 @@ export function createWebHive(dataRoot) {
+     await mkdir(dir, { recursive: true, mode: 0o700 });
+     const installed = existsSync(patch);
+     const plugin = fileURLToPath(new URL('./web-hive-plugin.js', import.meta.url)).replaceAll('\\', '/');
++    const bridge = desktopBridgePlugin();
+     const [desktop] = await desktopMcpServers();
+     const overlay = [{ insert: [
+       { id: 'dsh-go-hive', name: plugin, config: { dataRoot } },
++      ...(bridge ? [{ id: 'dsh-go-bridge', name: bridge }] : []),
+       ...(desktop ? [{
+         id: 'dsh-go-desktop-mcp',
+         name: '@deepseek-ai/dsh-mcp-client',
+diff --git a/runtime/tests/agent-host-web-hive.test.mjs b/runtime/tests/agent-host-web-hive.test.mjs
+index 7e7eb92bb..1cc4c600c 100644
+--- a/runtime/tests/agent-host-web-hive.test.mjs
++++ b/runtime/tests/agent-host-web-hive.test.mjs
+@@ -1,7 +1,7 @@
+ // Exercise the actual loopback protocol, Cordis hooks and room bindings without a model account.
+ import assert from 'node:assert/strict';
+ import { once } from 'node:events';
+-import { mkdtemp, readFile, rm } from 'node:fs/promises';
++import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+ import { createServer } from 'node:http';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+@@ -125,6 +125,37 @@ test('the Web patch also gives the harness the desktop MCP client', async t => {
+   assert.ok(entries.some(entry => entry.id === 'dsh-go-hive'));
+ });
+ 
++test('the Web patch loads the app-carried bridge unless the profile installs it', async t => {
++  const bridgeRoot = await mkdtemp(join(tmpdir(), 'web-hive-bridge-'));
++  const home = await mkdtemp(join(tmpdir(), 'web-hive-home-'));
++  await mkdir(join(bridgeRoot, 'lib'), { recursive: true });
++  await writeFile(join(bridgeRoot, 'lib', 'index.js'), 'export const name = "dsh-go-bridge";\n');
++  const previousBridge = process.env.DSH_GO_BRIDGE_DIR, previousHome = process.env.DSH_HOME;
++  process.env.DSH_GO_BRIDGE_DIR = bridgeRoot;
++  process.env.DSH_HOME = home;
++  t.after(async () => {
++    if (previousBridge === undefined) delete process.env.DSH_GO_BRIDGE_DIR;
++    else process.env.DSH_GO_BRIDGE_DIR = previousBridge;
++    if (previousHome === undefined) delete process.env.DSH_HOME;
++    else process.env.DSH_HOME = previousHome;
++    await rm(bridgeRoot, { recursive: true, force: true });
++    await rm(home, { recursive: true, force: true });
++  });
++  const entries = async dataRoot => JSON.parse(await readFile(join(dataRoot, 'dsh', 'hive.yml'), 'utf8'))[0].insert;
++  const first = await setup(t);
++  assert.equal(
++    (await entries(first.dataRoot)).find(entry => entry.id === 'dsh-go-bridge')?.name,
++    join(bridgeRoot, 'lib', 'index.js').replaceAll('\\', '/'),
++  );
++  await mkdir(join(home, 'profiles', 'web'), { recursive: true });
++  await writeFile(
++    join(home, 'profiles', 'web', 'package.json'),
++    JSON.stringify({ dsh: { profile: { bundles: ['dsh-go-bridge'] } } }),
++  );
++  const second = await setup(t);
++  assert.equal((await entries(second.dataRoot)).find(entry => entry.id === 'dsh-go-bridge'), undefined);
++});
++
+ test('WebDSH joins only invited chats, both sides can ask and wait, ACP returns on disconnect', async t => {
+   const { dataRoot, hive, peers, hub } = await setup(t);
+   const available = async () => (await peers.around()).agents.map(a => a.id);
+diff --git a/tooling/build-desktop-linux.sh b/tooling/build-desktop-linux.sh
+index 94e4551f4..e4ce27fbe 100755
+--- a/tooling/build-desktop-linux.sh
++++ b/tooling/build-desktop-linux.sh
+@@ -235,6 +235,11 @@ tar -xJf "$node_tarball" -C "$extract_dir" "node-v${NODE_VERSION}-linux-x64/bin/
+ install -Dm755 "$extract_dir/node-v${NODE_VERSION}-linux-x64/bin/node" "$stage_dir/data/node/node"
+ printf '%s\n' "$NODE_VERSION" > "$stage_dir/data/node/VERSION"
+ 
++bridge_src="$ROOT/runtime/bridge/dsh-go-bridge"
++[[ -d "$bridge_src" ]] || die "missing desktop bridge: $bridge_src"
++mkdir -p "$stage_dir/data/bridge"
++cp -a "$bridge_src" "$stage_dir/data/bridge/dsh-go-bridge"
++
+ resolve_system_lib() {
+   local soname="$1"
+   local path=""
+@@ -295,6 +300,8 @@ required_files=(
+   "data/icudtl.dat"
+   "data/node/node"
+   "data/node/VERSION"
++  "data/bridge/dsh-go-bridge/lib/index.js"
++  "data/bridge/dsh-go-bridge/package.json"
+   "data/flutter_assets/NativeAssetsManifest.json"
+   "data/flutter_assets/desktop/app_icon.png"
+   "dsh-go.desktop"
+diff --git a/tooling/build-desktop-macos.sh b/tooling/build-desktop-macos.sh
+index 08ae0e4c0..7731ad5aa 100755
+--- a/tooling/build-desktop-macos.sh
++++ b/tooling/build-desktop-macos.sh
+@@ -174,10 +174,16 @@ for chip in "${chips[@]}"; do
+   mkdir -p "$app/Contents/Resources/node"
+   tar -xzf "$cache_dir/$node.tar.gz" -C "$app/Contents/Resources/node" --strip-components 1 \
+     "$node/LICENSE" "$node/bin/node" "$node/lib/node_modules/npm"
++  bridge_src="$ROOT/runtime/bridge/dsh-go-bridge"
++  [[ -d "$bridge_src" ]] || die "missing desktop bridge: $bridge_src"
++  mkdir -p "$app/Contents/Resources/bridge"
++  cp -a "$bridge_src" "$app/Contents/Resources/bridge/dsh-go-bridge"
+   sign_app "$app"
+   for binary in "$app/Contents/MacOS/DSH Go" "$app/Contents/Frameworks/App.framework/App" "$app/Contents/Resources/node/bin/node"; do
+     [[ "$(lipo -archs "$binary")" == "$slice" ]] || die "$binary is not $slice only"
+   done
++  [[ -f "$app/Contents/Resources/bridge/dsh-go-bridge/lib/index.js" ]] \
++    || die "missing desktop bridge in $app"
+ 
+   dmg="$out_dir/dsh-go-macos-$chip-$version$suffix.dmg"
+   ln -s /Applications "$stage/Applications"
+diff --git a/tooling/build-desktop.ps1 b/tooling/build-desktop.ps1
+index 9d23a933f..395f6a9fc 100644
+--- a/tooling/build-desktop.ps1
++++ b/tooling/build-desktop.ps1
+@@ -104,6 +104,9 @@ try {
+   $nodeDir = Join-Path $stage 'data/node'
+   New-Item -ItemType Directory -Force $nodeDir | Out-Null
+   Copy-Item -LiteralPath (Join-Path $tmp "node-v$NodeVersion-win-x64/node.exe") -Destination (Join-Path $nodeDir 'node.exe') -Force
++  $bridgeDir = Join-Path $stage 'data/bridge'
++  New-Item -ItemType Directory -Force $bridgeDir | Out-Null
++  Copy-Item -LiteralPath (Join-Path $repo 'runtime/bridge/dsh-go-bridge') -Destination (Join-Path $bridgeDir 'dsh-go-bridge') -Recurse -Force
+ 
+   $forbidden = @(
+     'native_assets.json',
+@@ -127,6 +130,8 @@ try {
+     'data/app.so',
+     'data/icudtl.dat',
+     'data/node/node.exe',
++    'data/bridge/dsh-go-bridge/lib/index.js',
++    'data/bridge/dsh-go-bridge/package.json',
+     'data/flutter_assets/NativeAssetsManifest.json',
+     'data/flutter_assets/desktop/app_icon.ico'
+   )
