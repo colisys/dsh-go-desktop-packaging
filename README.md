@@ -15,6 +15,8 @@
   - `100`：修正 DS Bot 安装/版本卡片在桌面端的提示，未安装与需要更新时不再显示“手机端暂不支持”。
   - `110`：修复桌面本机“打开网页版”：读取本机 DSH 的 `port`/`token`，macOS 用内嵌 WebView，Linux/Windows 无内嵌 WebView 时用系统浏览器打开。
   - `120`：第三方模型配置增加“增量系统提示（缓存友好）”开关（顶层 `systemPromptUpdate: 'in-history'`）；`llm-pi-ai` 接受该字段并映射为 `supportsMidConvoSystemMessages`，不再受 OpenAI-compatible 协议 compat gate 限制，提升前缀 KV 缓存命中。补丁不含 golden PNG 图片；如需运行该页 golden 测试，应用后在 `app/` 执行 `flutter test --update-goldens test/providers/provider_model_test.dart`。
+  - `130`：Linux 桌面端和后台 agent-host 将 `DSH_HOME` 设为 `~/.dsh-go/engine`，避免与官方 Harness 共用 `~/.dsh` 时发生存储格式冲突。原目录不变，已有会话和插件不会自动迁移。
+  - `140`：设置页按币种精确合计已登录账户的充值和赠送余额，沿用账户详情页的显示规则（正余额截断到分，例如 `¥42.699` 显示为 `¥42.69`）。API Key 余额的显示不变。
 - `patches/v2.3.3/macos/deps-compat.patch`：可选的 macOS 第三方依赖兼容补丁，应用到 pub-cache，不应用到上游源码。
 - `LICENSE` / `NOTICE`：AGPL-3.0 许可与上游归属、品牌素材限制说明。
 
