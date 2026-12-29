@@ -1,0 +1,59 @@
+diff --git a/app/lib/state/account_api.dart b/app/lib/state/account_api.dart
+--- a/app/lib/state/account_api.dart
++++ b/app/lib/state/account_api.dart
+@@ -459,6 +459,13 @@
+   return total?.toPlainString();
+ }
+ 
++String? formatAccountWalletTotal(AccountBalance account) {
++  final wallets = [...account.recharge, ...account.bonus];
++  if (wallets.isEmpty) return null;
++  final currency = wallets.any((w) => w.currency == 'CNY') ? 'CNY' : wallets.first.currency;
++  return '${currencySymbol(currency)}${formatWalletAmount(sumWallets(wallets, currency) ?? '0')}';
++}
++
+ String _groupCents(BigInt cents) {
+   final whole = (cents ~/ BigInt.from(100)).toString();
+   final frac = (cents % BigInt.from(100)).toString().padLeft(2, '0');
+diff --git a/app/lib/ui/settings/settings_screen.dart b/app/lib/ui/settings/settings_screen.dart
+--- a/app/lib/ui/settings/settings_screen.dart
++++ b/app/lib/ui/settings/settings_screen.dart
+@@ -522,13 +522,16 @@
+     final remoteOnly = runtime.status.runtimeMissing && !active.isLocal;
+ 
+     // The account's wallets when signed in; otherwise the key's balance.
+-    final money = account.signedIn && wallets != null ? balanceFromAccount(wallets) : balance.balance;
++    final keyBalance = balance.balance;
++    final money = account.signedIn && wallets != null
++        ? formatAccountWalletTotal(wallets)
++        : keyBalance == null ? null : formatMoney(keyBalance);
+     final low = !account.signedIn && balance.isLow;
+     final balanceLine = money == null
+         ? null
+         : low
+-        ? l10n.hubSettingsBalanceLow(formatMoney(money))
+-        : l10n.hubSettingsBalance(formatMoney(money));
++        ? l10n.hubSettingsBalanceLow(money)
++        : l10n.hubSettingsBalance(money);
+ 
+     final Widget leading;
+     final String title;
+diff --git a/app/test/account/account_state_test.dart b/app/test/account/account_state_test.dart
+--- a/app/test/account/account_state_test.dart
++++ b/app/test/account/account_state_test.dart
+@@ -30,6 +30,15 @@
+ AccountController _account(ProviderContainer c) => c.read(accountProvider.notifier);
+ 
+ void main() {
++  test('wallet total sums exact amounts before truncating to cents', () {
++    const account = AccountBalance(
++      recharge: [AccountWallet(currency: 'USD', balance: '10'), AccountWallet(currency: 'CNY', balance: '42.689')],
++      bonus: [AccountWallet(currency: 'CNY', balance: '0.010999999999999999')],
++    );
++    expect(formatAccountWalletTotal(account), '¥42.69');
++    expect(formatAccountWalletTotal(const AccountBalance()), isNull);
++  });
++
+   group('connection', () {
+     test('unknown without an engine, then follows the Host snapshot', () async {
+       final api = FakeAccountApi();
